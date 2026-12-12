@@ -9,12 +9,13 @@ repository = "https://github.com/rafawo/vmsavedstatetodump-rs"
 readme = "README.md"
 keywords = ["windows", "vmsavedstatedump", "hyper-v", "vmrs"]
 categories = ["api-bindings", "os::windows-apis"]
-build = "build.rs"
 exclude = [
     "vmsavedstatedumpprovider.dll",
     "vmsavedstatedumpprovider.pdb",
 ]
 
 [dependencies]
+winerror-rs = "0.1"
+windows-sys = { version = "0.101", features = ["Win32_System_Hypervisor"] }
 widestring = "0.4.0"
 winapi = { version = "0.3.6", features =  ["winbase"] }

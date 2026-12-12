@@ -1,0 +1,45 @@
+name: spike
+
+# Step 1 spike (throwaway): builds this branch against the unpublished
+# winerror-rs branch through a CI-only [patch.crates-io], and runs the spike
+# tests on a real Windows machine.
+
+on:
+  push:
+    branches: [claude/project-thread-q83kgu]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  PATCH: >-
+    --config patch.crates-io.winerror-rs.git="https://github.com/rafawo/winerror-rs"
+    --config patch.crates-io.winerror-rs.branch="claude/project-thread-q83kgu"
+
+jobs:
+  check-from-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: cargo check $PATCH --target x86_64-pc-windows-msvc --all-features --all-targets
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Put vmsavedstatedumpprovider.dll on PATH
+        run: |
+          dll=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/vmsavedstatedumpprovider.dll | sort -V | tail -1)
+          echo "Using $dll"
+          cygpath -w "$(dirname "$dll")" >> "$GITHUB_PATH"
+      - name: Spike tests
+        run: cargo test $PATCH --all-features --test spike -- --nocapture
+      - name: Existing integration tests (informational, old GetRegisterValue signature)
+        continue-on-error: true
+        run: cargo test $PATCH --test integration_test -- --test-threads=1
