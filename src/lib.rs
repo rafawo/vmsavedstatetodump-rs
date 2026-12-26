@@ -13,8 +13,8 @@
 //! version 1607, a `.bin` and a `.vsv` file). This crate reads those files
 //! through the VM Saved State Dump Provider API of the Windows SDK: virtual
 //! processor registers, paging mode, address translation, guest memory, guest
-//! OS details,
-//! nested virtualization and Virtual Trust Levels.
+//! OS details and, with symbols loaded, global variables, type layouts and
+//! call stacks.
 //!
 //! ```no_run
 //! # #[cfg(not(windows))] fn main() {}
@@ -48,6 +48,8 @@
 
 #[cfg(windows)]
 mod saved_state;
+#[cfg(windows)]
+mod symbols;
 
 pub mod registers;
 pub mod types;
@@ -58,6 +60,8 @@ pub use saved_state::{
     MemoryChunks, SavedState, SavedStateFiles, Vp, apply_pending_replay_log,
     locate_saved_state_files,
 };
+#[cfg(windows)]
+pub use symbols::Symbols;
 pub use types::{
     Architecture, DosImage, GlobalVariable, GuestOs, GuestOsVendor, MemoryChunk, MicrosoftOs,
     Module, OpenSourceOs, PagingMode, VtlSet,
