@@ -1,20 +1,37 @@
 [package]
 name = "vmsavedstatedump_rs"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["rafawo <rafawo1@hotmail.com>"]
+edition = "2024"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-edition = "2018"
-description = "Rust abstractions of VmSavedStateDumpProvider Windows 10 SDK API."
+description = "Safe, idiomatic Rust API to read Hyper-V saved state files (.vmrs, .bin/.vsv): virtual processors, registers, guest memory and symbols."
 repository = "https://github.com/rafawo/vmsavedstatetodump-rs"
+documentation = "https://docs.rs/vmsavedstatedump_rs"
 readme = "README.md"
-keywords = ["windows", "vmsavedstatedump", "hyper-v", "vmrs"]
+keywords = ["windows", "hyper-v", "vmrs", "saved-state"]
 categories = ["api-bindings", "os::windows-apis"]
-build = "build.rs"
-exclude = [
-    "vmsavedstatedumpprovider.dll",
-    "vmsavedstatedumpprovider.pdb",
-]
+# The saved state fixtures in tests/ are large, so they stay out of the package.
+include = ["src/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
 
 [dependencies]
-widestring = "0.4.0"
-winapi = { version = "0.3.6", features =  ["winbase"] }
+winerror-rs = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+winutils-rs = "0.3"
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Hypervisor",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
