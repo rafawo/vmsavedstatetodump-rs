@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vmsavedstatedump_rs::{HResult, Result, SavedState, codes};
+use vmsavedstatedump_rs::{Result, SavedState, codes};
 
 fn load_provider(dll: impl AsRef<Path>) -> Result<()> {
     // SAFETY: the DLLs are Microsoft's.
@@ -39,15 +39,11 @@ fn sdk_dll() -> PathBuf {
 
 #[test]
 fn a_program_picks_the_dll_once() {
-    const ERROR_MOD_NOT_FOUND: HResult = HResult::from_win32(126);
-    const ERROR_PROC_NOT_FOUND: HResult = HResult::from_win32(127);
-    const ERROR_ALREADY_INITIALIZED: HResult = HResult::from_win32(1247);
-
     // One that isn't there and one that isn't the right one don't count.
     let error = load_provider(r"C:\missing\vmsavedstatedumpprovider.dll").unwrap_err();
-    assert_eq!(error.code(), ERROR_MOD_NOT_FOUND, "{error:?}");
+    assert_eq!(error.code(), codes::ERROR_MOD_NOT_FOUND, "{error:?}");
     let error = load_provider(r"C:\Windows\System32\kernel32.dll").unwrap_err();
-    assert_eq!(error.code(), ERROR_PROC_NOT_FOUND, "{error:?}");
+    assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND, "{error:?}");
     let error = load_provider("vmsavedstatedumpprovider.dll").unwrap_err();
     assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
 
@@ -61,7 +57,7 @@ fn a_program_picks_the_dll_once() {
     assert_eq!(state.vp_count().unwrap(), 4);
 
     let error = load_provider(&copy).unwrap_err();
-    assert_eq!(error.code(), ERROR_ALREADY_INITIALIZED, "{error:?}");
+    assert_eq!(error.code(), codes::ERROR_ALREADY_INITIALIZED, "{error:?}");
     // Windows doesn't delete the file of a loaded DLL.
     std::fs::remove_file(&copy).unwrap_err();
 }

@@ -20,9 +20,10 @@ use windows_sys::Win32::System::Threading::{
 };
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::mem::LocalMem;
+use winutils_rs::wide;
 
 use crate::provider;
-use crate::saved_state::{SavedState, c_str, from_c_str, out_call, take_local_string, wide_str};
+use crate::saved_state::{SavedState, c_str, from_c_str, out_call, take_local_string};
 use crate::types::{DosImage, GlobalVariable, Module, TypeField};
 
 /// Every call that uses DbgHelp holds this: only one thread at a time may use
@@ -142,7 +143,7 @@ impl SavedState {
     /// one of the SDK's Debugging Tools next to the program, with the
     /// `dbghelp.dll` from there.
     pub fn load_symbols(&self, search_path: Option<&str>) -> Result<Symbols<'_>> {
-        let search_path = search_path.map(wide_str).transpose()?;
+        let search_path = search_path.map(wide::argument).transpose()?;
         let mut dbghelp = dbghelp();
         if dbghelp.owner.is_some() {
             return Err(Error::with_detail(
