@@ -47,7 +47,8 @@ impl Architecture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PagingMode {
-    /// Paging is off: virtual addresses are physical addresses.
+    /// Paging is off, as in firmware and boot loaders of 32 bits: virtual
+    /// addresses are physical addresses.
     NonPaged,
     /// 32-bit paging, two levels.
     Bit32,
@@ -126,33 +127,24 @@ impl core::fmt::Debug for VtlSet {
     }
 }
 
-/// A range of guest physical memory present in the saved state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct MemoryChunk {
-    /// The first guest physical page of the range.
-    pub start_page: u64,
-    /// The number of pages in the range.
-    pub page_count: u64,
-}
-
-impl MemoryChunk {
-    /// The first guest physical address of the range, for a page size from
-    /// [`MemoryChunks::page_size`](crate::MemoryChunks::page_size).
-    pub const fn start_address(&self, page_size: u64) -> u64 {
-        self.start_page * page_size
-    }
-
-    /// The size of the range in bytes, for a page size from
-    /// [`MemoryChunks::page_size`](crate::MemoryChunks::page_size).
-    pub const fn size(&self, page_size: u64) -> u64 {
-        self.page_count * page_size
-    }
+/// What [`Vp::translate`](crate::Vp::translate) finds at a guest virtual
+/// address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Translation {
+    /// The address is mapped to this guest physical address.
+    Mapped(u64),
+    /// Nothing is mapped there, nor anywhere else in the region around it.
+    Unmapped {
+        /// The size of that region in bytes. It starts at a multiple of this.
+        size: u64,
+    },
 }
 
 /// A PE image found in guest memory, such as a kernel or driver.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DosImage {
-    /// The name of the image's PDB, from its debug directory.
+    /// The name of the image's PDB without its extension, such as `ntkrnlmp`
+    /// for the Windows kernel.
     pub pdb_name: String,
     /// The guest virtual address the image is loaded at.
     pub base_address: u64,
@@ -162,23 +154,60 @@ pub struct DosImage {
     pub timestamp: u32,
 }
 
-/// An image loaded in a guest process, for
-/// [`Symbols::unwind_call_stack`](crate::Symbols::unwind_call_stack).
+/// An image whose symbols
+/// [`Symbols::unwind_call_stack`](crate::Symbols::unwind_call_stack) loads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Module {
-    /// The name of the process that loaded the image.
-    pub process_image_name: String,
+    /// The name of the image's file, such as `ntkrnlmp.exe`. The call stack has
+    /// it without the extension.
+    pub name: String,
     /// The image.
     pub image: DosImage,
 }
 
-/// Where a global variable lives in guest memory.
+/// A field of a type of the guest, from
+/// [`Symbols::type_fields`](crate::Symbols::type_fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct TypeField {
+    /// The field's name.
+    pub name: String,
+    /// Where it starts in the type, in bytes.
+    pub offset: u32,
+    /// Its size in bytes.
+    pub size: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl TypeField {
+    /// Reads the fields that the API describes as JSON, and sorts them by offset
+    /// and name. `None` if the text isn't as documented.
+    pub(crate) fn from_json(text: &str) -> Option<Vec<Self>> {
+        let fields: serde_json::Map<_, _> = serde_json::from_str(text).ok()?;
+        let mut fields = fields
+            .into_iter()
+            .map(|(name, field)| {
+                Some(Self {
+                    name,
+                    offset: field["FieldOffset"].as_u64()?.try_into().ok()?,
+                    size: field["FieldSize"].as_u64()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        fields.sort_by(|a, b| (a.offset, &a.name).cmp(&(b.offset, &b.name)));
+        Some(fields)
+    }
+}
+
+/// Where a global variable is in the guest's memory, from
+/// [`Symbols::global_variable`](crate::Symbols::global_variable).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct GlobalVariable {
     /// Its guest virtual address.
     pub address: u64,
-    /// Its size in bytes.
-    pub size: u32,
+    /// Its size in bytes, if the symbols have it. Microsoft's public ones don't.
+    pub size: Option<u32>,
 }
 
 /// The operating system a guest reported to the hypervisor.
@@ -186,6 +215,7 @@ pub struct GlobalVariable {
 /// Guests write this to the hypervisor's guest OS ID register while they boot,
 /// so a guest that never did reports [`GuestOs::Unknown`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum GuestOs {
     /// The guest did not report an operating system.
     Unknown,
@@ -201,19 +231,23 @@ pub enum GuestOs {
         minor_version: u8,
         /// Service version, such as a service pack.
         service_version: u8,
-        /// Build number.
+        /// The build number that the guest reports. It isn't the one of Windows
+        /// in current versions: Windows Server 2025, build 26100, says 10011
+        /// here. The kernel's variable `nt!NtBuildNumber` has that one, see
+        /// [`Symbols::read_global_variable`](crate::Symbols::read_global_variable).
         build_number: u16,
     },
     /// An open source operating system, such as Linux.
     OpenSource {
         /// The operating system.
         os: OpenSourceOs,
-        /// The OS type field, which each operating system defines.
-        os_type: u8,
-        /// The version, as each operating system encodes it. Linux puts its
-        /// kernel version here.
+        /// A number that says more about the operating system, such as which
+        /// distribution it is. Most leave it 0.
+        vendor_specific: u8,
+        /// The version, as each operating system encodes it. Linux has the one
+        /// of its kernel here: `0x0006_0800` is 6.8.
         version: u32,
-        /// Build number.
+        /// The build number. Most leave it 0.
         build_number: u16,
     },
 }
@@ -236,8 +270,8 @@ impl GuestOs {
             GuestOs::OpenSource {
                 build_number: raw as u16,
                 version: (raw >> 16) as u32,
-                os: OpenSourceOs::from_raw((raw >> 48) as u8),
-                os_type: ((raw >> 56) & 0x7f) as u8,
+                vendor_specific: (raw >> 48) as u8,
+                os: OpenSourceOs::from_raw(((raw >> 56) & 0x7f) as u8),
             }
         }
     }
@@ -245,20 +279,25 @@ impl GuestOs {
 
 /// The vendor of a closed source guest operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum GuestOsVendor {
+    /// Not set.
+    Undefined,
     /// Microsoft.
     Microsoft,
     /// HPE.
     Hpe,
     /// LANCOM.
     Lancom,
-    /// Another vendor, by its ID.
+    /// Another vendor, by its ID. A later version of this crate can have a name
+    /// for it.
     Other(u16),
 }
 
 impl GuestOsVendor {
     const fn from_raw(raw: u16) -> Self {
         match raw {
+            0 => GuestOsVendor::Undefined,
             1 => GuestOsVendor::Microsoft,
             2 => GuestOsVendor::Hpe,
             512 => GuestOsVendor::Lancom,
@@ -269,6 +308,7 @@ impl GuestOsVendor {
 
 /// A Microsoft guest operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MicrosoftOs {
     /// Not set.
     Undefined,
@@ -282,7 +322,8 @@ pub enum MicrosoftOs {
     WindowsNt,
     /// Windows CE.
     WindowsCe,
-    /// Another operating system, by its ID.
+    /// Another operating system, by its ID. A later version of this crate can
+    /// have a name for it.
     Other(u8),
 }
 
@@ -302,6 +343,7 @@ impl MicrosoftOs {
 
 /// An open source guest operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum OpenSourceOs {
     /// Not set.
     Undefined,
@@ -313,7 +355,8 @@ pub enum OpenSourceOs {
     Xen,
     /// Illumos.
     Illumos,
-    /// Another operating system, by its ID.
+    /// Another operating system, by its ID. A later version of this crate can
+    /// have a name for it.
     Other(u8),
 }
 
@@ -382,25 +425,53 @@ mod tests {
                 build_number: 19041,
             }
         );
-        let linux = (1u64 << 63) | (1 << 48) | (0x0005_0f00 << 16);
+        // Linux 6.8, as the kernel writes it.
         assert_eq!(
-            GuestOs::from_raw(linux),
+            GuestOs::from_raw(0x8100_0006_0800_0000),
             GuestOs::OpenSource {
                 os: OpenSourceOs::Linux,
-                os_type: 0,
-                version: 0x0005_0f00,
+                vendor_specific: 0,
+                version: 0x0006_0800,
                 build_number: 0
+            }
+        );
+        assert_eq!(
+            GuestOs::from_raw(0x8280_0000_0000_0001),
+            GuestOs::OpenSource {
+                os: OpenSourceOs::FreeBsd,
+                vendor_specific: 0x80,
+                version: 0,
+                build_number: 1
             }
         );
     }
 
     #[test]
-    fn chunk_addresses() {
-        let chunk = MemoryChunk {
-            start_page: 2,
-            page_count: 3,
+    fn type_fields() {
+        let fields = r#"{
+            "Overlay": { "FieldOffset": 8, "FieldSize": 8 },
+            "Blink": { "FieldOffset": 8, "FieldSize": 8 },
+            "Flink": { "FieldOffset": 0, "FieldSize": 8 }
+        }"#;
+        let field = |name: &str, offset| TypeField {
+            name: name.to_owned(),
+            offset,
+            size: 8,
         };
-        assert_eq!(chunk.start_address(4096), 8192);
-        assert_eq!(chunk.size(4096), 12288);
+        assert_eq!(
+            TypeField::from_json(fields).unwrap(),
+            [field("Flink", 0), field("Blink", 8), field("Overlay", 8)]
+        );
+        assert_eq!(TypeField::from_json("{}"), Some(vec![]));
+        for other in [
+            "",
+            "null",
+            "[]",
+            r#"{ "a": 1 }"#,
+            r#"{ "a": { "FieldOffset": 0 } }"#,
+            r#"{ "a": { "FieldOffset": 4294967296, "FieldSize": 1 } }"#,
+        ] {
+            assert_eq!(TypeField::from_json(other), None, "{other}");
+        }
     }
 }

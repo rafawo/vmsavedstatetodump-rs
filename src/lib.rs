@@ -9,17 +9,17 @@
 //! Safe, idiomatic access to Hyper-V saved state files.
 //!
 //! When Hyper-V saves or checkpoints a virtual machine, it writes the guest's
-//! memory and processor state to a `.vmrs` file (or, before Windows 10
-//! version 1607, a `.bin` and a `.vsv` file). This crate reads those files
-//! through the VM Saved State Dump Provider API of the Windows SDK: virtual
-//! processor registers, paging mode, address translation, guest memory, guest
-//! OS details and, with symbols loaded, global variables, type layouts and
-//! call stacks.
+//! memory and processor state to a `.vmrs` file (or a `.bin` and a `.vsv` file,
+//! for virtual machines that still have the configuration version of Windows
+//! Server 2012 R2 or an older one). This crate reads those files through the VM
+//! Saved State Dump Provider API of the Windows SDK: virtual processor
+//! registers, paging mode, address translation, guest memory, guest OS details
+//! and, with symbols loaded, global variables, type layouts and call stacks.
 //!
 //! ```no_run
 //! # #[cfg(not(windows))] fn main() {}
 //! # #[cfg(windows)]
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> vmsavedstatedump_rs::Result<()> {
 //! use vmsavedstatedump_rs::{SavedState, X64Register};
 //!
 //! let state = SavedState::open_vmrs(r"C:\VMs\test\Virtual Machines\vm.vmrs")?;
@@ -37,33 +37,40 @@
 //!
 //! # Requirements
 //!
-//! The API lives in `vmsavedstatedumpprovider.dll`, which ships with the
-//! Windows SDK (`Windows Kits\10\bin\<version>\x64`), not with Windows. A
-//! program using this crate needs that DLL next to its executable or on
-//! `PATH`, or Windows refuses to start it.
+//! The API is in `vmsavedstatedumpprovider.dll`, which comes with the Windows
+//! SDK and not with Windows. It must be from the SDK for Windows 11, 10.0.22000,
+//! or a newer one. The crate loads it when it first needs it: from the folder of
+//! the program or one on `PATH`, or else from the newest Windows SDK on the
+//! computer. `load_provider` picks another one.
 //!
 //! The crate builds on every target, so code using it can be checked on any
 //! OS, but everything that reads a saved state is Windows only. Every error is
-//! a [`winerror_rs::Error`].
+//! an [`Error`], whose code can be compared with those in [`codes`].
 
+#[cfg(windows)]
+mod provider;
 #[cfg(windows)]
 mod saved_state;
 #[cfg(windows)]
 mod symbols;
 
-pub mod registers;
-pub mod types;
+mod registers;
+mod types;
 
-pub use registers::{Arm64Register, Register, RegisterValue, X64Register};
+#[cfg(windows)]
+pub use provider::load_provider;
+pub use registers::{
+    Arm64Register, DescriptorTable, FpControlStatus, Register, RegisterValue, Segment, X64Register,
+    XmmControlStatus,
+};
 #[cfg(windows)]
 pub use saved_state::{
-    MemoryChunks, SavedState, SavedStateFiles, Vp, apply_pending_replay_log,
-    locate_saved_state_files,
+    SavedState, SavedStateFiles, Vp, apply_pending_replay_log, locate_saved_state_files,
 };
 #[cfg(windows)]
 pub use symbols::Symbols;
 pub use types::{
-    Architecture, DosImage, GlobalVariable, GuestOs, GuestOsVendor, MemoryChunk, MicrosoftOs,
-    Module, OpenSourceOs, PagingMode, VtlSet,
+    Architecture, DosImage, GlobalVariable, GuestOs, GuestOsVendor, MicrosoftOs, Module,
+    OpenSourceOs, PagingMode, Translation, TypeField, VtlSet,
 };
-pub use winerror_rs::{Error, HResult, Result};
+pub use winerror_rs::{Error, HResult, Result, codes};

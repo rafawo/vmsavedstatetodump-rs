@@ -20,6 +20,7 @@ use core::fmt;
 /// A register of an x64 or x86 virtual processor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum X64Register {
     /// `RAX`.
     Rax = 0,
@@ -157,7 +158,7 @@ pub enum X64Register {
 
 impl X64Register {
     /// Every register of this architecture, in the API's order.
-    pub const ALL: [X64Register; 66] = [
+    pub const ALL: &[Self] = &[
         X64Register::Rax,
         X64Register::Rcx,
         X64Register::Rdx,
@@ -241,6 +242,7 @@ impl From<X64Register> for Register {
 /// A register of an Arm64 virtual processor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum Arm64Register {
     /// General purpose register `X0`.
     X0 = 67,
@@ -306,9 +308,9 @@ pub enum Arm64Register {
     Lr = 97,
     /// Program counter.
     Pc = 98,
-    /// `SP_E_L0`.
+    /// `SP_EL0`.
     SpEl0 = 99,
-    /// `SP_E_L1`.
+    /// `SP_EL1`.
     SpEl1 = 100,
     /// Current program status register.
     Cpsr = 101,
@@ -380,55 +382,55 @@ pub enum Arm64Register {
     FpStatus = 134,
     /// Floating-point control register, `FPCR`.
     FpControl = 135,
-    /// `ESR_E_L1`.
+    /// `ESR_EL1`.
     EsrEl1 = 136,
-    /// `SPSR_E_L1`.
+    /// `SPSR_EL1`.
     SpsrEl1 = 137,
-    /// `FAR_E_L1`.
+    /// `FAR_EL1`.
     FarEl1 = 138,
-    /// `PAR_E_L1`.
+    /// `PAR_EL1`.
     ParEl1 = 139,
-    /// `ELR_E_L1`.
+    /// `ELR_EL1`.
     ElrEl1 = 140,
-    /// `TTBR0_E_L1`.
+    /// `TTBR0_EL1`.
     Ttbr0El1 = 141,
-    /// `TTBR1_E_L1`.
+    /// `TTBR1_EL1`.
     Ttbr1El1 = 142,
-    /// `VBAR_E_L1`.
+    /// `VBAR_EL1`.
     VbarEl1 = 143,
-    /// `SCTLR_E_L1`.
+    /// `SCTLR_EL1`.
     SctlrEl1 = 144,
-    /// `ACTLR_E_L1`.
+    /// `ACTLR_EL1`.
     ActlrEl1 = 145,
-    /// `TCR_E_L1`.
+    /// `TCR_EL1`.
     TcrEl1 = 146,
-    /// `MAIR_E_L1`.
+    /// `MAIR_EL1`.
     MairEl1 = 147,
-    /// `AMAIR_E_L1`.
+    /// `AMAIR_EL1`.
     AmairEl1 = 148,
-    /// `TPIDR_E_L0`.
+    /// `TPIDR_EL0`.
     TpidrEl0 = 149,
-    /// `TPIDRRO_E_L0`.
+    /// `TPIDRRO_EL0`.
     TpidrroEl0 = 150,
-    /// `TPIDR_E_L1`.
+    /// `TPIDR_EL1`.
     TpidrEl1 = 151,
-    /// `CONTEXT_IDR_E_L1`.
+    /// `CONTEXTIDR_EL1`.
     ContextIdrEl1 = 152,
-    /// `CPACR_E_L1`.
+    /// `CPACR_EL1`.
     CpacrEl1 = 153,
-    /// `CSSELR_E_L1`.
+    /// `CSSELR_EL1`.
     CsselrEl1 = 154,
-    /// `CNTKCTL_E_L1`.
+    /// `CNTKCTL_EL1`.
     CntkctlEl1 = 155,
-    /// `CNTV_CVAL_E_L0`.
+    /// `CNTV_CVAL_EL0`.
     CntvCvalEl0 = 156,
-    /// `CNTV_CTL_E_L0`.
+    /// `CNTV_CTL_EL0`.
     CntvCtlEl0 = 157,
 }
 
 impl Arm64Register {
     /// Every register of this architecture, in the API's order.
-    pub const ALL: [Arm64Register; 91] = [
+    pub const ALL: &[Self] = &[
         Arm64Register::X0,
         Arm64Register::X1,
         Arm64Register::X2,
@@ -538,6 +540,7 @@ impl From<Arm64Register> for Register {
 /// Both register enums convert into it, so `vp.register(X64Register::Rip)`
 /// works directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Register {
     /// An x64 or x86 register.
     X64(X64Register),
@@ -629,8 +632,8 @@ impl RegisterValue {
     }
 
     /// The value as an x64 descriptor table register (`GDTR` or `IDTR`).
-    pub fn table(&self) -> Table {
-        Table {
+    pub fn table(&self) -> DescriptorTable {
+        DescriptorTable {
             limit: self.u16_at(0),
             base: self.u64_at(8),
         }
@@ -665,6 +668,7 @@ impl fmt::Debug for RegisterValue {
 
 /// An x64 segment register.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Segment {
     /// Base address.
     pub base: u64,
@@ -678,7 +682,8 @@ pub struct Segment {
 
 /// An x64 descriptor table register.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Table {
+#[non_exhaustive]
+pub struct DescriptorTable {
     /// Limit.
     pub limit: u16,
     /// Base address.
@@ -687,6 +692,7 @@ pub struct Table {
 
 /// The x87 control and status register.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct FpControlStatus {
     /// Control word.
     pub control: u16,
@@ -703,6 +709,7 @@ pub struct FpControlStatus {
 
 /// The SSE control and status register.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct XmmControlStatus {
     /// Data address of the last x87 instruction. In 32-bit mode the low 32
     /// bits are the offset and the next 16 bits the data segment.
@@ -758,7 +765,7 @@ mod tests {
         );
         assert_eq!(
             value.table(),
-            Table {
+            DescriptorTable {
                 limit: 0x7788,
                 base: 0xa09b_0010_0000_ffff
             }
