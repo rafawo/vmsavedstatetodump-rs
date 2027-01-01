@@ -16,9 +16,7 @@ use core::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_INITIALIZED, ERROR_MOD_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::System::Hypervisor as sys;
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RegGetValueW,
@@ -56,7 +54,7 @@ pub unsafe fn load_provider(dll: impl AsRef<Path>) -> Result<()> {
     }
     PROVIDER.set(load(dll)?).map_err(|_| {
         Error::with_detail(
-            HResult::from_win32(ERROR_ALREADY_INITIALIZED),
+            codes::ERROR_ALREADY_INITIALIZED,
             format!("{NAME} is loaded already"),
         )
     })
@@ -64,19 +62,16 @@ pub unsafe fn load_provider(dll: impl AsRef<Path>) -> Result<()> {
 
 /// Loads a DLL, if it's one that this crate can use.
 fn load(dll: &Path) -> Result<Library> {
-    let name = dll.to_str().ok_or_else(|| {
-        Error::with_detail(
-            codes::E_INVALIDARG,
-            format!("the path {} isn't Unicode", dll.display()),
-        )
-    })?;
-    let library = Library::load(name)?;
+    // SAFETY: the file is Microsoft's, which the caller of `load_provider`
+    // guarantees, or `find` by where it looks. The DLL has nothing that goes on
+    // when it's unloaded, which only happens before anything was called.
+    let library = unsafe { Library::load(dll) }?;
     // Some functions of older SDKs have the same names and other parameters,
     // such as `GetRegisterValue`. This one is new since they changed.
     // SAFETY: this only looks the function up. It isn't called.
     unsafe { library.symbol::<unsafe extern "system" fn()>("GetGuestOsInfo") }.map_err(
         |error| {
-            error.set_detail(format!(
+            error.context(format_args!(
                 "{} isn't the {NAME} of the Windows SDK 10.0.22000 or a newer one",
                 dll.display()
             ))
@@ -118,7 +113,7 @@ fn find() -> Result<Library> {
     }
     Err(first_error.unwrap_or_else(|| {
         Error::with_detail(
-            HResult::from_win32(ERROR_MOD_NOT_FOUND),
+            codes::ERROR_MOD_NOT_FOUND,
             format!(
                 "{NAME} comes with the Windows SDK, and is neither there, nor next to the program, nor on PATH"
             ),

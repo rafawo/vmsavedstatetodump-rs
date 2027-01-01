@@ -192,29 +192,6 @@ const _: () = {
 
 const _: () = assert!(core::mem::size_of::<sys::VIRTUAL_PROCESSOR_REGISTER>() == 16);
 
-/// Encodes a path for a `PCWSTR` argument.
-pub(crate) fn wide_path(path: &Path) -> Result<Vec<u16>> {
-    let wide = wide::os_to_wide(path.as_os_str());
-    if wide[..wide.len() - 1].contains(&0) {
-        return Err(Error::with_detail(
-            codes::E_INVALIDARG,
-            format!("the path {} contains a NUL character", path.display()),
-        ));
-    }
-    Ok(wide)
-}
-
-/// Encodes text for a `PCWSTR` argument.
-pub(crate) fn wide_str(text: &str) -> Result<Vec<u16>> {
-    if text.contains('\0') {
-        return Err(Error::with_detail(
-            codes::E_INVALIDARG,
-            format!("{text:?} contains a NUL character"),
-        ));
-    }
-    Ok(wide::to_wide(text))
-}
-
 /// Encodes text for a `PCSTR` argument.
 pub(crate) fn c_str(text: &str) -> Result<CString> {
     CString::new(text).map_err(|_| {
@@ -310,8 +287,8 @@ pub fn locate_saved_state_files(
     vm_name: &str,
     checkpoint: Option<&str>,
 ) -> Result<SavedStateFiles> {
-    let vm_name = wide_str(vm_name)?;
-    let checkpoint = checkpoint.map(wide_str).transpose()?;
+    let vm_name = wide::argument(vm_name)?;
+    let checkpoint = checkpoint.map(wide::argument).transpose()?;
     let mut bin = LocalMem::<u16>::null();
     let mut vsv = LocalMem::<u16>::null();
     let mut vmrs = LocalMem::<u16>::null();
@@ -346,7 +323,7 @@ pub fn locate_saved_state_files(
 /// in place. The API opens the file exclusively, so nothing else may have it
 /// open.
 pub fn apply_pending_replay_log(vmrs: impl AsRef<Path>) -> Result<()> {
-    let vmrs = wide_path(vmrs.as_ref())?;
+    let vmrs = wide::argument(vmrs.as_ref())?;
     // SAFETY: the path is NUL-terminated and outlives the call.
     unsafe { provider::ApplyPendingSavedStateFileReplayLog(vmrs.as_ptr()) }
 }
@@ -403,7 +380,7 @@ impl SavedState {
 
     /// Opens a `.vmrs` saved state file.
     pub fn open_vmrs(vmrs: impl AsRef<Path>) -> Result<Self> {
-        let vmrs = wide_path(vmrs.as_ref())?;
+        let vmrs = wide::argument(vmrs.as_ref())?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: the path is NUL-terminated and outlives the call.
         unsafe { provider::LoadSavedStateFile(vmrs.as_ptr(), &mut handle) }?;
@@ -412,8 +389,8 @@ impl SavedState {
 
     /// Opens a saved state stored as a `.bin` and a `.vsv` file.
     pub fn open_bin_vsv(bin: impl AsRef<Path>, vsv: impl AsRef<Path>) -> Result<Self> {
-        let bin = wide_path(bin.as_ref())?;
-        let vsv = wide_path(vsv.as_ref())?;
+        let bin = wide::argument(bin.as_ref())?;
+        let vsv = wide::argument(vsv.as_ref())?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: the paths are NUL-terminated and outlive the call.
         unsafe { provider::LoadSavedStateFiles(bin.as_ptr(), vsv.as_ptr(), &mut handle) }?;
