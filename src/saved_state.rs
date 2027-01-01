@@ -10,13 +10,15 @@
 
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::{CStr, c_void};
+use core::marker::PhantomData;
 use core::ops::{ControlFlow, Range};
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::System::Hypervisor as sys;
 use winerror_rs::{Error, Result, codes};
@@ -913,63 +915,10 @@ impl Vp<'_> {
         standalone: &[u64],
         mut found: impl FnMut(&DosImage) -> ControlFlow<()> + Send,
     ) -> Result<()> {
-        /// What the callback returns.
-        const GO_ON: windows_sys::core::BOOL = 0;
-        const STOP: windows_sys::core::BOOL = 1;
-
-        struct Scan<'f> {
-            found: &'f mut (dyn FnMut(&DosImage) -> ControlFlow<()> + Send),
-            range: Range<u64>,
-            standalone: &'f [u64],
-            /// The images that `found` had already, by address.
-            seen: BTreeSet<u64>,
-            over: bool,
-            panic: Option<Box<dyn Any + Send>>,
-        }
-
-        unsafe extern "system" fn trampoline(
-            context: *const c_void,
-            info: *const sys::DOS_IMAGE_INFO,
-        ) -> windows_sys::core::BOOL {
-            // SAFETY: the context is the one passed below, which outlives the
-            // scan. The API may call this from several threads.
-            let scan = unsafe { &*context.cast::<Mutex<Scan<'_>>>() };
-            let mut scan = scan.lock().unwrap_or_else(PoisonError::into_inner);
-            if scan.over {
-                return STOP;
-            }
-            if info.is_null() {
-                return GO_ON;
-            }
-            // SAFETY: the API passes a valid image description.
-            let info = unsafe { &*info };
-            let image = DosImage {
-                // SAFETY: the name is null or NUL-terminated.
-                pdb_name: unsafe { from_c_str(info.PdbName) },
-                base_address: info.ImageBaseAddress,
-                size: info.ImageSize,
-                timestamp: info.Timestamp,
-            };
-            // The API reports some twice, and one that starts where the range
-            // ends.
-            let base = image.base_address;
-            let wanted = scan.range.contains(&base) || scan.standalone.contains(&base);
-            if !wanted || !scan.seen.insert(base) {
-                return GO_ON;
-            }
-            match catch_unwind(AssertUnwindSafe(|| (scan.found)(&image))) {
-                Ok(ControlFlow::Continue(())) => return GO_ON,
-                Ok(ControlFlow::Break(())) => {}
-                Err(panic) => scan.panic = Some(panic),
-            }
-            scan.over = true;
-            STOP
-        }
-
         let count = u32::try_from(standalone.len()).map_err(|_| {
             Error::with_detail(codes::E_INVALIDARG, "too many standalone addresses")
         })?;
-        let context = Mutex::new(Scan {
+        let scan = RunningScan::new(Scan {
             found: &mut found,
             range: range.clone(),
             standalone,
@@ -977,11 +926,8 @@ impl Vp<'_> {
             over: false,
             panic: None,
         });
-        fn shared<T: Sync>(value: &T) -> *mut c_void {
-            core::ptr::from_ref(value).cast_mut().cast()
-        }
-        // SAFETY: the context outlives the call and threads can share it, the
-        // trampoline matches the callback type, and the address list is
+        // SAFETY: the context is a key, not a pointer, and a late call with it
+        // is ignored. The callback has the right type, and the address list is
         // readable for `count` items.
         let result = unsafe {
             provider::ScanMemoryForDosImages(
@@ -990,8 +936,8 @@ impl Vp<'_> {
                 // The scan goes down from the first address to the second.
                 range.end,
                 range.start,
-                shared(&context),
-                Some(trampoline),
+                scan.key as *mut c_void,
+                Some(on_image),
                 if standalone.is_empty() {
                     core::ptr::null()
                 } else {
@@ -1000,8 +946,7 @@ impl Vp<'_> {
                 count,
             )
         };
-        let scan = context.into_inner().unwrap_or_else(PoisonError::into_inner);
-        if let Some(panic) = scan.panic {
+        if let Some(panic) = scan.end() {
             resume_unwind(panic);
         }
         result
@@ -1079,9 +1024,148 @@ impl Vp<'_> {
     }
 }
 
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What [`Vp::scan_for_dos_images`] shares with its callback.
+struct Scan<'a> {
+    found: &'a mut (dyn FnMut(&DosImage) -> ControlFlow<()> + Send + 'a),
+    range: Range<u64>,
+    standalone: &'a [u64],
+    /// The images that `found` had already, by address.
+    seen: BTreeSet<u64>,
+    over: bool,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+/// `None` once the scan has returned, as what it borrows may be gone then.
+type SharedScan = Arc<Mutex<Option<Scan<'static>>>>;
+
+/// The scans that run. The API gets the key of a scan, not a pointer to it: it
+/// calls back from several threads, and nothing says that they are done when
+/// it returns.
+static SCANS: Mutex<BTreeMap<usize, SharedScan>> = Mutex::new(BTreeMap::new());
+
+/// A scan in [`SCANS`], until this is dropped.
+struct RunningScan<'a> {
+    key: usize,
+    scan: SharedScan,
+    borrowed: PhantomData<Scan<'a>>,
+}
+
+impl<'a> RunningScan<'a> {
+    fn new(scan: Scan<'a>) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        // SAFETY: this only changes the lifetime, and `end` takes the scan away
+        // before `'a` ends, at the latest when `self` is dropped.
+        let scan = unsafe { core::mem::transmute::<Scan<'a>, Scan<'static>>(scan) };
+        let scan = Arc::new(Mutex::new(Some(scan)));
+        let key = NEXT.fetch_add(1, Ordering::Relaxed);
+        lock(&SCANS).insert(key, Arc::clone(&scan));
+        Self {
+            key,
+            scan,
+            borrowed: PhantomData,
+        }
+    }
+
+    /// Takes the scan away from the callback. Waits for a call that is running.
+    /// Returns what the callback panicked with, if it did.
+    fn end(&self) -> Option<Box<dyn Any + Send>> {
+        lock(&SCANS).remove(&self.key);
+        lock(&self.scan).take()?.panic
+    }
+}
+
+impl Drop for RunningScan<'_> {
+    fn drop(&mut self) {
+        drop(self.end());
+    }
+}
+
+/// What the callback of a scan returns.
+const GO_ON: windows_sys::core::BOOL = 0;
+const STOP: windows_sys::core::BOOL = 1;
+
+/// The callback of [`Vp::scan_for_dos_images`]. `context` is the key of a scan
+/// in [`SCANS`].
+unsafe extern "system" fn on_image(
+    context: *const c_void,
+    info: *const sys::DOS_IMAGE_INFO,
+) -> windows_sys::core::BOOL {
+    let scan = lock(&SCANS).get(&(context as usize)).cloned();
+    let Some(scan) = scan else { return STOP };
+    let mut scan = lock(&scan);
+    let Some(scan) = scan.as_mut().filter(|scan| !scan.over) else {
+        return STOP;
+    };
+    if info.is_null() {
+        return GO_ON;
+    }
+    // SAFETY: the API passes a valid image description.
+    let info = unsafe { &*info };
+    let image = DosImage {
+        // SAFETY: the name is null or NUL-terminated.
+        pdb_name: unsafe { from_c_str(info.PdbName) },
+        base_address: info.ImageBaseAddress,
+        size: info.ImageSize,
+        timestamp: info.Timestamp,
+    };
+    // The API reports some twice, and one that starts where the range ends.
+    let base = image.base_address;
+    let wanted = scan.range.contains(&base) || scan.standalone.contains(&base);
+    if !wanted || !scan.seen.insert(base) {
+        return GO_ON;
+    }
+    match catch_unwind(AssertUnwindSafe(|| (scan.found)(&image))) {
+        Ok(ControlFlow::Continue(())) => return GO_ON,
+        Ok(ControlFlow::Break(())) => {}
+        Err(panic) => scan.panic = Some(panic),
+    }
+    scan.over = true;
+    STOP
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_call_of_a_scan_finds_nothing() {
+        let mut images = Vec::new();
+        let mut found = |image: &DosImage| {
+            images.push(image.base_address);
+            ControlFlow::Continue(())
+        };
+        let scan = RunningScan::new(Scan {
+            found: &mut found,
+            range: 0..100,
+            standalone: &[200],
+            seen: BTreeSet::new(),
+            over: false,
+            panic: None,
+        });
+        let key = scan.key;
+        let call = |address| {
+            let info = sys::DOS_IMAGE_INFO {
+                PdbName: core::ptr::null(),
+                ImageBaseAddress: address,
+                ImageSize: 1,
+                Timestamp: 2,
+            };
+            // SAFETY: the description lives longer than the call.
+            unsafe { on_image(key as *const c_void, &info) }
+        };
+        for address in [10, 10, 100, 200] {
+            assert_eq!(call(address), GO_ON);
+        }
+        assert!(scan.end().is_none());
+        assert_eq!(call(20), STOP);
+        drop(scan);
+        assert_eq!(call(30), STOP);
+        assert_eq!(images, [10, 200]);
+    }
 
     #[test]
     fn reads_go_on_until_a_part_is_short() {
