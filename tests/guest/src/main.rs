@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let folder = state.with_extension("vm");
     let store = LayerStore::open(&folder.join("layers"))?;
     let image = store.pull("mcr.microsoft.com/windows/nanoserver:ltsc2025")?;
-    let files = image.utility_vm().ok_or("the image has no VM")?;
+    let files = image.layer.utility_vm().ok_or("the image has no VM")?;
     let scratch = folder.join("scratch.vhdx");
     create_utility_vm_scratch(&scratch, &files)?;
 
