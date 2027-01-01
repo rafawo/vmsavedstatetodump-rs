@@ -8,20 +8,25 @@
 
 //! The saved state file and its virtual processors.
 
+use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::{CStr, c_void};
 use core::ops::{ControlFlow, Range};
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use windows_sys::Win32::System::Hypervisor as sys;
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::mem::LocalMem;
 use winutils_rs::wide;
 
+use crate::provider;
 use crate::registers::{Arm64Register, Register, RegisterValue, X64Register};
-use crate::types::{Architecture, DosImage, GuestOs, MemoryChunk, PagingMode, VtlSet};
+use crate::symbols::dbghelp;
+use crate::types::{Architecture, DosImage, GuestOs, PagingMode, Translation, VtlSet};
 
 // The register enums are written out by hand so they build on every target;
 // these checks keep them in step with the Windows SDK numbering.
@@ -247,18 +252,37 @@ fn take_local_path(text: &LocalMem<u16>) -> Option<PathBuf> {
     (!units.is_empty()).then(|| PathBuf::from(wide::os_from_wide(units)))
 }
 
-/// A buffer length for the API, which takes 32-bit sizes. Larger buffers are
-/// filled up to 4 GiB less one byte.
-fn buffer_len(buffer: &[u8]) -> u32 {
-    u32::try_from(buffer.len()).unwrap_or(u32::MAX)
+/// Fills `buffer` with calls of `read`, which gets where to go on, a part of
+/// the buffer and its size. The API's sizes have 32 bits, so a larger buffer
+/// needs several. Ends with the first part that isn't filled, and returns the
+/// number of bytes read.
+fn read_parts(
+    start: u64,
+    buffer: &mut [u8],
+    mut read: impl FnMut(u64, &mut [u8], u32) -> Result<u32>,
+) -> Result<usize> {
+    const PART: usize = 1 << 30;
+    let mut done = 0;
+    for part in buffer.chunks_mut(PART) {
+        let got = read(start + done as u64, part, part.len() as u32)? as usize;
+        done += got;
+        if got < part.len() {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 /// The files that make up a virtual machine's saved state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SavedStateFiles {
-    /// A single `.vmrs` file, used since Windows 10 version 1607.
+    /// A single `.vmrs` file, as virtual machines have since Windows 10 and
+    /// Windows Server 2016.
     Vmrs(PathBuf),
-    /// A `.bin` memory file and a `.vsv` device state file, used before.
+    /// A `.bin` memory file and a `.vsv` device state file. Virtual machines
+    /// from older versions of Windows have them until their configuration
+    /// version is upgraded.
     BinVsv {
         /// The `.bin` file.
         bin: PathBuf,
@@ -293,8 +317,8 @@ pub fn locate_saved_state_files(
     let mut vmrs = LocalMem::<u16>::null();
     // SAFETY: the strings are NUL-terminated and outlive the call; the out
     // pointers receive LocalAlloc'd strings that the LocalMem owners free.
-    HResult(unsafe {
-        sys::LocateSavedStateFiles(
+    unsafe {
+        provider::LocateSavedStateFiles(
             vm_name.as_ptr(),
             checkpoint
                 .as_ref()
@@ -303,8 +327,7 @@ pub fn locate_saved_state_files(
             vsv.as_out_ptr(),
             vmrs.as_out_ptr(),
         )
-    })
-    .ok()?;
+    }?;
     if let Some(vmrs) = take_local_path(&vmrs) {
         return Ok(SavedStateFiles::Vmrs(vmrs));
     }
@@ -325,16 +348,22 @@ pub fn locate_saved_state_files(
 pub fn apply_pending_replay_log(vmrs: impl AsRef<Path>) -> Result<()> {
     let vmrs = wide_path(vmrs.as_ref())?;
     // SAFETY: the path is NUL-terminated and outlives the call.
-    HResult(unsafe { sys::ApplyPendingSavedStateFileReplayLog(vmrs.as_ptr()) }).ok()
+    unsafe { provider::ApplyPendingSavedStateFileReplayLog(vmrs.as_ptr()) }
 }
 
-/// An open saved state, released on drop.
+/// An open saved state, released on drop. Its files are locked until then.
 ///
 /// Reads go through `&self`. The type is [`Send`] but not [`Sync`]: the
 /// provider keeps per-handle caches, so use one `SavedState` per thread.
 #[derive(Debug)]
 pub struct SavedState {
     handle: *mut c_void,
+    /// Whether there is a [`Symbols`](crate::Symbols) of this saved state.
+    pub(crate) symbols: Cell<bool>,
+    /// The processors with a paging mode that the caller picked.
+    forced_paging: RefCell<BTreeSet<u32>>,
+    /// Where the guest has memory, once something asked for it.
+    memory: OnceCell<Vec<Range<u64>>>,
 }
 
 // SAFETY: the handle is not tied to the thread that opened it.
@@ -342,9 +371,13 @@ unsafe impl Send for SavedState {}
 
 impl Drop for SavedState {
     fn drop(&mut self) {
+        // The symbols were leaked instead of dropped.
+        if self.symbols.get() {
+            dbghelp().release(self.handle);
+        }
         // SAFETY: the handle is valid and released exactly once. Nothing can
         // be done about a failure here.
-        unsafe { sys::ReleaseSavedStateFiles(self.handle) };
+        let _ = unsafe { provider::ReleaseSavedStateFiles(self.handle) };
     }
 }
 
@@ -353,19 +386,28 @@ macro_rules! out_call {
         let mut $out: $ty = Default::default();
         // SAFETY: the handle is valid for the lifetime of the borrow, and the
         // out pointer is a valid, writable local.
-        HResult(unsafe { $call }).ok().map(|()| $out)
+        unsafe { $call }.map(|()| $out)
     }};
 }
 pub(crate) use out_call;
 
 impl SavedState {
+    fn new(handle: *mut c_void) -> Self {
+        Self {
+            handle,
+            symbols: Cell::new(false),
+            forced_paging: RefCell::default(),
+            memory: OnceCell::new(),
+        }
+    }
+
     /// Opens a `.vmrs` saved state file.
     pub fn open_vmrs(vmrs: impl AsRef<Path>) -> Result<Self> {
         let vmrs = wide_path(vmrs.as_ref())?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: the path is NUL-terminated and outlives the call.
-        HResult(unsafe { sys::LoadSavedStateFile(vmrs.as_ptr(), &mut handle) }).ok()?;
-        Ok(Self { handle })
+        unsafe { provider::LoadSavedStateFile(vmrs.as_ptr(), &mut handle) }?;
+        Ok(Self::new(handle))
     }
 
     /// Opens a saved state stored as a `.bin` and a `.vsv` file.
@@ -374,9 +416,8 @@ impl SavedState {
         let vsv = wide_path(vsv.as_ref())?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: the paths are NUL-terminated and outlive the call.
-        HResult(unsafe { sys::LoadSavedStateFiles(bin.as_ptr(), vsv.as_ptr(), &mut handle) })
-            .ok()?;
-        Ok(Self { handle })
+        unsafe { provider::LoadSavedStateFiles(bin.as_ptr(), vsv.as_ptr(), &mut handle) }?;
+        Ok(Self::new(handle))
     }
 
     pub(crate) fn raw(&self) -> *mut c_void {
@@ -385,7 +426,7 @@ impl SavedState {
 
     /// The number of virtual processors.
     pub fn vp_count(&self) -> Result<u32> {
-        out_call!(u32, |count| sys::GetVpCount(self.handle, &mut count))
+        out_call!(u32, |count| provider::GetVpCount(self.handle, &mut count))
     }
 
     /// A virtual processor by index. The index is checked by the calls made
@@ -400,113 +441,150 @@ impl SavedState {
     }
 
     /// Reads guest physical memory at `address` into `buffer` and returns the
-    /// number of bytes read.
+    /// number of bytes read. It's less than asked for only where the memory
+    /// ends, or has a gap (see [`memory_ranges`](Self::memory_ranges)), and 0
+    /// for an address without memory.
     pub fn read_physical(&self, address: u64, buffer: &mut [u8]) -> Result<usize> {
-        let mut read = 0u32;
-        // SAFETY: the buffer is writable for the length passed.
-        HResult(unsafe {
-            sys::ReadGuestPhysicalAddress(
-                self.handle,
-                address,
-                buffer.as_mut_ptr().cast(),
-                buffer_len(buffer),
-                &mut read,
-            )
-        })
-        .ok()?;
-        Ok(read as usize)
+        let mut done = 0;
+        // The provider itself goes on at a gap, with the memory behind it.
+        while let Some(range) = self.memory_at(address.saturating_add(done as u64))? {
+            let address = address + done as u64;
+            let left = usize::try_from(range.end - address).unwrap_or(usize::MAX);
+            let len = left.min(buffer.len() - done);
+            let read = read_parts(address, &mut buffer[done..][..len], |address, part, len| {
+                let mut read = 0u32;
+                // SAFETY: the buffer is writable for the length passed.
+                unsafe {
+                    provider::ReadGuestPhysicalAddress(
+                        self.handle,
+                        address,
+                        part.as_mut_ptr().cast(),
+                        len,
+                        &mut read,
+                    )
+                }?;
+                Ok(read)
+            })?;
+            done += read;
+            if read < len || done == buffer.len() {
+                break;
+            }
+        }
+        Ok(done)
     }
 
-    /// The layout of guest physical memory: which page ranges the saved state
-    /// holds.
-    pub fn memory_chunks(&self) -> Result<MemoryChunks> {
+    /// The guest physical addresses that the saved state has memory for, lowest
+    /// first. There are gaps between them where the guest has devices.
+    pub fn memory_ranges(&self) -> Result<&[Range<u64>]> {
+        match self.memory.get() {
+            Some(ranges) => Ok(ranges),
+            None => {
+                let ranges = self.query_memory_ranges()?;
+                Ok(self.memory.get_or_init(|| ranges))
+            }
+        }
+    }
+
+    /// The range of memory with `address`.
+    fn memory_at(&self, address: u64) -> Result<Option<&Range<u64>>> {
+        let mut ranges = self.memory_ranges()?.iter();
+        Ok(ranges.find(|range| range.contains(&address)))
+    }
+
+    fn query_memory_ranges(&self) -> Result<Vec<Range<u64>>> {
         let mut page_size = 0u64;
         let mut count = 0u64;
         // SAFETY: a null chunk buffer asks only for the count and page size.
-        let first = HResult(unsafe {
-            sys::GetGuestPhysicalMemoryChunks(
+        let first = unsafe {
+            provider::GetGuestPhysicalMemoryChunks(
                 self.handle,
                 &mut page_size,
                 core::ptr::null_mut(),
                 &mut count,
             )
-        });
+        };
         if count == 0 {
-            first.ok()?;
-            return Ok(MemoryChunks {
-                page_size,
-                chunks: Vec::new(),
-            });
+            first?;
+            return Ok(Vec::new());
         }
         let len = usize::try_from(count).map_err(|_| Error::new(codes::E_OUTOFMEMORY))?;
-        let mut raw = vec![sys::GPA_MEMORY_CHUNK::default(); len];
+        let mut chunks = vec![sys::GPA_MEMORY_CHUNK::default(); len];
         // SAFETY: the buffer holds `count` chunks.
-        HResult(unsafe {
-            sys::GetGuestPhysicalMemoryChunks(
+        unsafe {
+            provider::GetGuestPhysicalMemoryChunks(
                 self.handle,
                 &mut page_size,
-                raw.as_mut_ptr(),
+                chunks.as_mut_ptr(),
                 &mut count,
             )
-        })
-        .ok()?;
-        raw.truncate(usize::try_from(count).unwrap_or(len));
-        let chunks = raw
+        }?;
+        chunks.truncate(usize::try_from(count).unwrap_or(len));
+        let mut ranges: Vec<_> = chunks
             .into_iter()
-            .map(|chunk| MemoryChunk {
-                start_page: chunk.GuestPhysicalStartPageIndex,
-                page_count: chunk.PageCount,
+            .map(|chunk| {
+                let start = chunk.GuestPhysicalStartPageIndex * page_size;
+                start..start + chunk.PageCount * page_size
             })
             .collect();
-        Ok(MemoryChunks { page_size, chunks })
+        ranges.sort_by_key(|range| range.start);
+        Ok(ranges)
     }
 
     /// The size of the guest memory stored in the file, in bytes.
     pub fn raw_memory_size(&self) -> Result<u64> {
-        out_call!(u64, |size| sys::GetGuestRawSavedMemorySize(
+        out_call!(u64, |size| provider::GetGuestRawSavedMemorySize(
             self.handle,
             &mut size
         ))
     }
 
     /// The offset in the stored memory, as [`read_raw`](Self::read_raw) takes
-    /// it, of a guest physical address.
-    pub fn physical_to_raw_offset(&self, address: u64) -> Result<u64> {
+    /// it, of a guest physical address. `None` if there is no memory at the
+    /// address.
+    pub fn physical_to_raw_offset(&self, address: u64) -> Result<Option<u64>> {
+        // The provider itself has one for the page behind a range too.
+        if self.memory_at(address)?.is_none() {
+            return Ok(None);
+        }
         out_call!(u64, |offset| {
-            sys::GuestPhysicalAddressToRawSavedMemoryOffset(self.handle, address, &mut offset)
+            provider::GuestPhysicalAddressToRawSavedMemoryOffset(self.handle, address, &mut offset)
         })
+        .map(Some)
     }
 
     /// Reads the stored guest memory as one flat range, whatever the guest's
-    /// physical layout, and returns the number of bytes read.
+    /// physical layout, and returns the number of bytes read. It's less than
+    /// asked for only at the end of the memory.
     pub fn read_raw(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        let mut read = 0u32;
-        // SAFETY: the buffer is writable for the length passed.
-        HResult(unsafe {
-            sys::ReadGuestRawSavedMemory(
-                self.handle,
-                offset,
-                buffer.as_mut_ptr().cast(),
-                buffer_len(buffer),
-                &mut read,
-            )
+        read_parts(offset, buffer, |offset, part, len| {
+            let mut read = 0u32;
+            // SAFETY: the buffer is writable for the length passed.
+            unsafe {
+                provider::ReadGuestRawSavedMemory(
+                    self.handle,
+                    offset,
+                    part.as_mut_ptr().cast(),
+                    len,
+                    &mut read,
+                )
+            }?;
+            Ok(read)
         })
-        .ok()?;
-        Ok(read as usize)
     }
 
     /// The Virtual Trust Levels the guest enabled.
     pub fn guest_enabled_vtls(&self) -> Result<VtlSet> {
-        out_call!(u32, |bits| sys::GetGuestEnabledVirtualTrustLevels(
+        out_call!(u32, |bits| provider::GetGuestEnabledVirtualTrustLevels(
             self.handle,
             &mut bits
         ))
         .map(VtlSet::from_bits)
     }
 
-    /// The operating system the guest reported for a Virtual Trust Level.
+    /// The operating system the guest reported for a Virtual Trust Level. Fails
+    /// with `E_INVALIDARG` for a level that the guest doesn't use.
     pub fn guest_os(&self, vtl: u8) -> Result<GuestOs> {
-        out_call!(sys::GUEST_OS_INFO, |info| sys::GetGuestOsInfo(
+        out_call!(sys::GUEST_OS_INFO, |info| provider::GetGuestOsInfo(
             self.handle,
             vtl,
             &mut info
@@ -515,88 +593,31 @@ impl SavedState {
         .map(|info| GuestOs::from_raw(unsafe { info.AsUINT64 }))
     }
 
-    /// Whether the guest ran its own hypervisor (nested virtualization).
+    /// Whether the guest ran its own hypervisor (nested virtualization) on at
+    /// least one of its processors.
     pub fn is_nested_virtualization_enabled(&self) -> Result<bool> {
-        out_call!(i32, |enabled| sys::IsNestedVirtualizationEnabled(
+        out_call!(i32, |enabled| provider::IsNestedVirtualizationEnabled(
             self.handle,
             &mut enabled
         ))
         .map(|enabled| enabled != 0)
     }
 
-    /// The most memory, in bytes, the provider keeps cached from the file.
+    /// How many blocks of the file the provider keeps in memory.
     pub fn memory_block_cache_limit(&self) -> Result<u64> {
-        out_call!(u64, |limit| sys::GetMemoryBlockCacheLimit(
+        out_call!(u64, |limit| provider::GetMemoryBlockCacheLimit(
             self.handle,
             &mut limit
         ))
     }
 
-    /// Sets the most memory, in bytes, the provider keeps cached from the
-    /// file.
+    /// Sets how many blocks of the file the provider keeps in memory. A block
+    /// has 1 MiB of the guest's memory. The default is 0, so that every read
+    /// goes to the file: raise it before many small reads. Going back to 0
+    /// frees them.
     pub fn set_memory_block_cache_limit(&self, limit: u64) -> Result<()> {
         // SAFETY: the handle is valid for the lifetime of self.
-        HResult(unsafe { sys::SetMemoryBlockCacheLimit(self.handle, limit) }).ok()
-    }
-}
-
-/// The guest physical memory layout, from [`SavedState::memory_chunks`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MemoryChunks {
-    page_size: u64,
-    chunks: Vec<MemoryChunk>,
-}
-
-impl MemoryChunks {
-    /// The page size the chunks count in, in bytes.
-    pub fn page_size(&self) -> u64 {
-        self.page_size
-    }
-
-    /// The chunks, lowest address first.
-    pub fn as_slice(&self) -> &[MemoryChunk] {
-        &self.chunks
-    }
-
-    /// Iterates over the chunks.
-    pub fn iter(&self) -> core::slice::Iter<'_, MemoryChunk> {
-        self.chunks.iter()
-    }
-
-    /// The number of chunks.
-    pub fn len(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Whether there are no chunks.
-    pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
-
-    /// The total size of guest memory in the chunks, in bytes.
-    pub fn total_size(&self) -> u64 {
-        self.chunks
-            .iter()
-            .map(|chunk| chunk.size(self.page_size))
-            .sum()
-    }
-}
-
-impl IntoIterator for MemoryChunks {
-    type Item = MemoryChunk;
-    type IntoIter = std::vec::IntoIter<MemoryChunk>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.chunks.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a MemoryChunks {
-    type Item = &'a MemoryChunk;
-    type IntoIter = core::slice::Iter<'a, MemoryChunk>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.chunks.iter()
+        unsafe { provider::SetMemoryBlockCacheLimit(self.handle, limit) }
     }
 }
 
@@ -619,7 +640,7 @@ impl Vp<'_> {
 
     /// The processor's architecture.
     pub fn architecture(&self) -> Result<Architecture> {
-        out_call!(i32, |arch| sys::GetArchitecture(
+        out_call!(i32, |arch| provider::GetArchitecture(
             self.handle(),
             self.id,
             &mut arch
@@ -631,31 +652,46 @@ impl Vp<'_> {
     /// states it can't tell on its own.
     pub fn force_architecture(&self, architecture: Architecture) -> Result<()> {
         // SAFETY: the handle is valid for the lifetime of the borrow.
-        HResult(unsafe { sys::ForceArchitecture(self.handle(), self.id, architecture.to_raw()) })
-            .ok()
+        unsafe { provider::ForceArchitecture(self.handle(), self.id, architecture.to_raw()) }
     }
 
     /// The processor's paging mode.
     pub fn paging_mode(&self) -> Result<PagingMode> {
-        out_call!(i32, |mode| sys::GetPagingMode(
+        let mode = out_call!(i32, |mode| provider::GetPagingMode(
             self.handle(),
             self.id,
             &mut mode
         ))
-        .map(PagingMode::from_raw)
+        .map(PagingMode::from_raw)?;
+        // The provider says so for a processor that has paging turned off, as
+        // in firmware and boot loaders, too.
+        if matches!(mode, PagingMode::Bit32 | PagingMode::Pae)
+            && !self.state.forced_paging.borrow().contains(&self.id)
+        {
+            const PAGING: u64 = 1 << 31;
+            if self.register(X64Register::Cr0)?.u64() & PAGING == 0 {
+                return Ok(PagingMode::NonPaged);
+            }
+        }
+        Ok(mode)
     }
 
-    /// Makes the provider translate addresses with `mode` instead of the mode
-    /// it reads from the processor state.
+    /// Translates addresses with `mode` instead of the mode that the
+    /// processor's state says.
     pub fn force_paging_mode(&self, mode: PagingMode) -> Result<()> {
         // SAFETY: the handle is valid for the lifetime of the borrow.
-        HResult(unsafe { sys::ForcePagingMode(self.handle(), self.id, mode.to_raw()) }).ok()
+        unsafe { provider::ForcePagingMode(self.handle(), self.id, mode.to_raw()) }?;
+        self.state.forced_paging.borrow_mut().insert(self.id);
+        Ok(())
     }
 
-    /// Reads a register.
+    /// Reads a register. Fails with `E_INVALIDARG` if the processor has another
+    /// [architecture](Self::architecture).
     ///
     /// ```no_run
-    /// # fn main() -> winerror_rs::Result<()> {
+    /// # #[cfg(not(windows))] fn main() {}
+    /// # #[cfg(windows)]
+    /// # fn main() -> vmsavedstatedump_rs::Result<()> {
     /// use vmsavedstatedump_rs::{SavedState, X64Register};
     ///
     /// let state = SavedState::open_vmrs("vm.vmrs")?;
@@ -665,47 +701,131 @@ impl Vp<'_> {
     /// # }
     /// ```
     pub fn register(&self, register: impl Into<Register>) -> Result<RegisterValue> {
-        let id = register.into().id();
+        let register = register.into();
         let value = out_call!(sys::VIRTUAL_PROCESSOR_REGISTER, |value| {
-            sys::GetRegisterValue(self.handle(), self.id, id, &mut value)
+            provider::GetRegisterValue(self.handle(), self.id, register.id(), &mut value)
         })?;
         // SAFETY: the union is 16 plain bytes, all initialized: it started
         // zeroed and the API wrote into it.
         let bytes: [u8; 16] = unsafe { core::mem::transmute(value) };
+        // The provider says 0 for a register that the processor doesn't have.
+        if bytes == [0; 16] {
+            let architecture = self.architecture()?;
+            let has_it = match register {
+                Register::X64(_) => architecture != Architecture::Arm64,
+                Register::Arm64(_) => {
+                    !matches!(architecture, Architecture::X86 | Architecture::X64)
+                }
+            };
+            if !has_it {
+                return Err(Error::with_detail(
+                    codes::E_INVALIDARG,
+                    format!("{register:?} isn't a register of {architecture:?}"),
+                ));
+            }
+        }
         Ok(RegisterValue::from_bytes(bytes))
     }
 
     /// Translates a guest virtual address to a guest physical address, through
-    /// the page tables in guest memory and the processor's state.
+    /// the page tables in guest memory and the processor's state. An address
+    /// that isn't mapped isn't an error here, unlike in
+    /// [`virtual_to_physical`](Self::virtual_to_physical): the result says how
+    /// far to go on from there.
     ///
-    /// When the address is not mapped the error is
-    /// `VM_SAVED_STATE_DUMP_E_VA_NOT_MAPPED`, and its detail gives the size of
-    /// the unmapped region where the API reports it.
-    pub fn virtual_to_physical(&self, address: u64) -> Result<u64> {
+    /// ```no_run
+    /// # #[cfg(not(windows))] fn main() {}
+    /// # #[cfg(windows)]
+    /// # fn main() -> vmsavedstatedump_rs::Result<()> {
+    /// use vmsavedstatedump_rs::{SavedState, Translation};
+    ///
+    /// // Counts the pages that are mapped in the lower half of the addresses.
+    /// let state = SavedState::open_vmrs("vm.vmrs")?;
+    /// state.set_memory_block_cache_limit(1024)?;
+    /// let (mut address, mut pages) = (0u64, 0);
+    /// while address < 0x8000_0000_0000 {
+    ///     match state.vp(0).translate(address)? {
+    ///         Translation::Mapped(_) => {
+    ///             pages += 1;
+    ///             address += 4096;
+    ///         }
+    ///         Translation::Unmapped { size } => address = address - address % size + size,
+    ///     }
+    /// }
+    /// println!("{pages} pages");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn translate(&self, address: u64) -> Result<Translation> {
+        if self.paging_mode()? == PagingMode::NonPaged {
+            return Ok(Translation::Mapped(address));
+        }
         let mut physical = 0u64;
         let mut unmapped = 0u64;
         // SAFETY: the handle is valid and both out pointers are writable.
-        let hr = HResult(unsafe {
-            sys::GuestVirtualAddressToPhysicalAddress(
+        let translated = unsafe {
+            provider::GuestVirtualAddressToPhysicalAddress(
                 self.handle(),
                 self.id,
                 address,
                 &mut physical,
                 &mut unmapped,
             )
-        });
-        match hr.ok() {
-            Ok(()) => Ok(physical),
-            Err(error) if unmapped != 0 => Err(error.set_detail(format!(
-                "{address:#x} is in an unmapped region of {unmapped:#x} bytes"
-            ))),
+        };
+        match translated {
+            Ok(()) => Ok(Translation::Mapped(physical)),
+            Err(error) if error.code() == codes::VM_SAVED_STATE_DUMP_E_VA_NOT_MAPPED => {
+                const PAGE: u64 = 4096;
+                Ok(Translation::Unmapped {
+                    size: unmapped.max(PAGE),
+                })
+            }
             Err(error) => Err(error),
         }
     }
 
+    /// The guest physical address of a guest virtual address, through the page
+    /// tables in guest memory and the processor's state.
+    ///
+    /// If the address isn't mapped, this fails with
+    /// `VM_SAVED_STATE_DUMP_E_VA_NOT_MAPPED`. [`translate`](Self::translate)
+    /// says more then.
+    pub fn virtual_to_physical(&self, address: u64) -> Result<u64> {
+        match self.translate(address)? {
+            Translation::Mapped(physical) => Ok(physical),
+            Translation::Unmapped { size } => Err(Error::with_detail(
+                codes::VM_SAVED_STATE_DUMP_E_VA_NOT_MAPPED,
+                format!("{address:#x} is in an unmapped region of {size:#x} bytes"),
+            )),
+        }
+    }
+
+    /// Reads guest memory at a virtual address into all of `buffer`, page by
+    /// page. Fails if one of the pages isn't
+    /// [mapped](Self::virtual_to_physical) or the saved state doesn't have it.
+    pub fn read_virtual(&self, address: u64, buffer: &mut [u8]) -> Result<()> {
+        const PAGE: u64 = 4096;
+        let mut address = address;
+        let mut rest = buffer;
+        while !rest.is_empty() {
+            let in_page = (PAGE - address % PAGE) as usize;
+            let (part, after) = rest.split_at_mut(in_page.min(rest.len()));
+            let physical = self.virtual_to_physical(address)?;
+            if self.state.read_physical(physical, part)? < part.len() {
+                return Err(Error::with_detail(
+                    codes::ERROR_HANDLE_EOF,
+                    format!("{address:#x} is at {physical:#x}, past the end of the memory"),
+                ));
+            }
+            address = address.wrapping_add(part.len() as u64);
+            rest = after;
+        }
+        Ok(())
+    }
+
     /// Whether the processor was running kernel code.
     pub fn in_kernel_space(&self) -> Result<bool> {
-        out_call!(i32, |kernel| sys::InKernelSpace(
+        out_call!(i32, |kernel| provider::InKernelSpace(
             self.handle(),
             self.id,
             &mut kernel
@@ -713,9 +833,11 @@ impl Vp<'_> {
         .map(|kernel| kernel != 0)
     }
 
-    /// The Virtual Trust Levels enabled on the processor.
+    /// The Virtual Trust Levels enabled on the processor. One that
+    /// [`force_active_vtl`](Self::force_active_vtl) was called with counts as
+    /// enabled from then on.
     pub fn enabled_vtls(&self) -> Result<VtlSet> {
-        out_call!(u32, |bits| sys::GetEnabledVirtualTrustLevels(
+        out_call!(u32, |bits| provider::GetEnabledVirtualTrustLevels(
             self.handle(),
             self.id,
             &mut bits
@@ -725,16 +847,17 @@ impl Vp<'_> {
 
     /// The Virtual Trust Level the processor was running in.
     pub fn active_vtl(&self) -> Result<u8> {
-        out_call!(u8, |vtl| sys::GetActiveVirtualTrustLevel(
+        out_call!(u8, |vtl| provider::GetActiveVirtualTrustLevel(
             self.handle(),
             self.id,
             &mut vtl
         ))
     }
 
-    /// Whether the processor's active Virtual Trust Level is enabled.
+    /// Whether the processor's active Virtual Trust Level is enabled. That can
+    /// only be false after [`force_active_vtl`](Self::force_active_vtl).
     pub fn is_active_vtl_enabled(&self) -> Result<bool> {
-        out_call!(i32, |enabled| sys::IsActiveVirtualTrustLevelEnabled(
+        out_call!(i32, |enabled| provider::IsActiveVirtualTrustLevelEnabled(
             self.handle(),
             self.id,
             &mut enabled
@@ -743,28 +866,38 @@ impl Vp<'_> {
     }
 
     /// Makes the provider read the processor's state, and translate its
-    /// addresses, in `vtl` instead of the level that was active.
+    /// addresses, in `vtl` instead of the level that was active. The levels
+    /// share some registers, which can have wrong values then.
+    ///
+    /// For a level that isn't [enabled](Self::enabled_vtls) this fails with
+    /// `VM_SAVED_STATE_DUMP_E_VP_VTL_NOT_ENABLED`, but the processor is in it
+    /// all the same, and has no registers there. Force another level to go on.
     pub fn force_active_vtl(&self, vtl: u8) -> Result<()> {
         // SAFETY: the handle is valid for the lifetime of the borrow.
-        HResult(unsafe { sys::ForceActiveVirtualTrustLevel(self.handle(), self.id, vtl) }).ok()
+        unsafe { provider::ForceActiveVirtualTrustLevel(self.handle(), self.id, vtl) }
     }
 
-    /// With nested virtualization, whether the processor was in host mode:
-    /// running the guest's own hypervisor rather than one of its guests.
-    pub fn is_nested_host_mode(&self) -> Result<bool> {
-        out_call!(i32, |host| sys::GetNestedVirtualizationMode(
+    /// With nested virtualization, whether the processor was in guest mode:
+    /// running a guest of the guest's own hypervisor, not the hypervisor.
+    pub fn is_nested_guest_mode(&self) -> Result<bool> {
+        out_call!(i32, |guest| provider::GetNestedVirtualizationMode(
             self.handle(),
             self.id,
-            &mut host
+            &mut guest
         ))
-        .map(|host| host != 0)
+        .map(|guest| guest != 0)
     }
 
-    /// With nested virtualization, makes the provider read the processor's
-    /// host mode (`true`) or guest mode (`false`) state. Returns the mode that
-    /// was in effect before.
+    /// For a processor in [nested guest mode](Self::is_nested_guest_mode),
+    /// makes the provider read the registers, and translate addresses, as the
+    /// guest's own hypervisor would find them after the next exit from its
+    /// guest. `false` goes back to the state of that guest. Returns whether
+    /// host mode was forced before.
+    ///
+    /// Only some registers can be read in host mode. Which ones depends on the
+    /// processor's vendor.
     pub fn force_nested_host_mode(&self, host_mode: bool) -> Result<bool> {
-        out_call!(i32, |old| sys::ForceNestedHostMode(
+        out_call!(i32, |old| provider::ForceNestedHostMode(
             self.handle(),
             self.id,
             host_mode.into(),
@@ -774,7 +907,7 @@ impl Vp<'_> {
     }
 
     /// Patches the provider's view of guest memory at a virtual address with
-    /// `fix`. The file on disk is not changed.
+    /// `fix`. All reads show it from then on. The file on disk is not changed.
     pub fn apply_memory_fix(&self, address: u64, fix: &[u8]) -> Result<()> {
         let len = u32::try_from(fix.len()).map_err(|_| {
             Error::with_detail(
@@ -783,26 +916,37 @@ impl Vp<'_> {
             )
         })?;
         // SAFETY: the buffer is readable for the length passed.
-        HResult(unsafe {
-            sys::ApplyGuestMemoryFix(self.handle(), self.id, address, fix.as_ptr().cast(), len)
-        })
-        .ok()
+        unsafe {
+            provider::ApplyGuestMemoryFix(self.handle(), self.id, address, fix.as_ptr().cast(), len)
+        }
     }
 
-    /// Scans a range of guest virtual memory for loaded PE images and calls
-    /// `found` for each one, until it returns [`ControlFlow::Break`].
+    /// Looks for loaded PE images in guest virtual memory and calls `found`
+    /// for each one, until it returns [`ControlFlow::Break`].
     ///
-    /// `standalone` lists more addresses to check on their own, outside
-    /// `range`. A panic in `found` stops the scan and is resumed once the API
-    /// returns.
+    /// The scan looks for images that start at an address in `range` or at one
+    /// of those in `standalone`. They come in no particular order, and `found`
+    /// can run on other threads, one call at a time. The scan reads every page
+    /// of the range, which is slow without
+    /// [a cache](SavedState::set_memory_block_cache_limit). A panic in `found`
+    /// stops it and is resumed once the API returns.
     pub fn scan_for_dos_images(
         &self,
         range: Range<u64>,
         standalone: &[u64],
-        mut found: impl FnMut(&DosImage) -> ControlFlow<()>,
+        mut found: impl FnMut(&DosImage) -> ControlFlow<()> + Send,
     ) -> Result<()> {
-        struct Context<'f> {
-            found: &'f mut dyn FnMut(&DosImage) -> ControlFlow<()>,
+        /// What the callback returns.
+        const GO_ON: windows_sys::core::BOOL = 0;
+        const STOP: windows_sys::core::BOOL = 1;
+
+        struct Scan<'f> {
+            found: &'f mut (dyn FnMut(&DosImage) -> ControlFlow<()> + Send),
+            range: Range<u64>,
+            standalone: &'f [u64],
+            /// The images that `found` had already, by address.
+            seen: BTreeSet<u64>,
+            over: bool,
             panic: Option<Box<dyn Any + Send>>,
         }
 
@@ -810,11 +954,15 @@ impl Vp<'_> {
             context: *const c_void,
             info: *const sys::DOS_IMAGE_INFO,
         ) -> windows_sys::core::BOOL {
-            // SAFETY: the context is the `Context` passed below, which the API
-            // hands back on the calling thread while the scan runs.
-            let context = unsafe { &mut *(context as *mut Context<'_>) };
-            if context.panic.is_some() || info.is_null() {
-                return 0;
+            // SAFETY: the context is the one passed below, which outlives the
+            // scan. The API may call this from several threads.
+            let scan = unsafe { &*context.cast::<Mutex<Scan<'_>>>() };
+            let mut scan = scan.lock().unwrap_or_else(PoisonError::into_inner);
+            if scan.over {
+                return STOP;
+            }
+            if info.is_null() {
+                return GO_ON;
             }
             // SAFETY: the API passes a valid image description.
             let info = unsafe { &*info };
@@ -825,32 +973,47 @@ impl Vp<'_> {
                 size: info.ImageSize,
                 timestamp: info.Timestamp,
             };
-            match catch_unwind(AssertUnwindSafe(|| (context.found)(&image))) {
-                Ok(ControlFlow::Continue(())) => 1,
-                Ok(ControlFlow::Break(())) => 0,
-                Err(panic) => {
-                    context.panic = Some(panic);
-                    0
-                }
+            // The API reports some twice, and one that starts where the range
+            // ends.
+            let base = image.base_address;
+            let wanted = scan.range.contains(&base) || scan.standalone.contains(&base);
+            if !wanted || !scan.seen.insert(base) {
+                return GO_ON;
             }
+            match catch_unwind(AssertUnwindSafe(|| (scan.found)(&image))) {
+                Ok(ControlFlow::Continue(())) => return GO_ON,
+                Ok(ControlFlow::Break(())) => {}
+                Err(panic) => scan.panic = Some(panic),
+            }
+            scan.over = true;
+            STOP
         }
 
         let count = u32::try_from(standalone.len()).map_err(|_| {
             Error::with_detail(codes::E_INVALIDARG, "too many standalone addresses")
         })?;
-        let mut context = Context {
+        let context = Mutex::new(Scan {
             found: &mut found,
+            range: range.clone(),
+            standalone,
+            seen: BTreeSet::new(),
+            over: false,
             panic: None,
-        };
-        // SAFETY: the context outlives the call, the trampoline matches the
-        // callback type, and the address list is readable for `count` items.
-        let hr = HResult(unsafe {
-            sys::ScanMemoryForDosImages(
+        });
+        fn shared<T: Sync>(value: &T) -> *mut c_void {
+            core::ptr::from_ref(value).cast_mut().cast()
+        }
+        // SAFETY: the context outlives the call and threads can share it, the
+        // trampoline matches the callback type, and the address list is
+        // readable for `count` items.
+        let result = unsafe {
+            provider::ScanMemoryForDosImages(
                 self.handle(),
                 self.id,
-                range.start,
+                // The scan goes down from the first address to the second.
                 range.end,
-                (&raw mut context).cast(),
+                range.start,
+                shared(&context),
                 Some(trampoline),
                 if standalone.is_empty() {
                     core::ptr::null()
@@ -859,21 +1022,100 @@ impl Vp<'_> {
                 },
                 count,
             )
-        });
-        if let Some(panic) = context.panic {
+        };
+        let scan = context.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some(panic) = scan.panic {
             resume_unwind(panic);
         }
-        hr.ok()
+        result
     }
 
-    /// Every PE image the scan of [`scan_for_dos_images`](Self::scan_for_dos_images)
-    /// finds in `range`.
+    /// The image of the Windows kernel. [`Symbols::load_module`] loads its
+    /// symbols.
+    ///
+    /// This looks for the image that has the processor's interrupt handlers. It
+    /// gives `None` if that isn't a Windows kernel, and also if the processor
+    /// ran a program whose address space lacks the kernel. That is how Windows
+    /// guards itself on processors with the Meltdown flaw: another one of the
+    /// guest's processors may find it.
+    ///
+    /// [`Symbols::load_module`]: crate::Symbols::load_module
+    pub fn windows_kernel(&self) -> Result<Option<DosImage>> {
+        /// More than the size of a kernel.
+        const DISTANCE: u64 = 64 << 20;
+
+        let Some(handler) = self.interrupt_handler()? else {
+            return Ok(None);
+        };
+        let mut kernel = None;
+        let range = handler.saturating_sub(DISTANCE)..handler;
+        self.scan_for_dos_images(range, &[], |image| {
+            if handler.wrapping_sub(image.base_address) < image.size.into() {
+                kernel = Some(image.clone());
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })?;
+        // Such as `ntkrnlmp` and `ntoskrnl`. Other images with handlers are the
+        // boot loader, and the secure kernel in Virtual Trust Level 1.
+        Ok(kernel.filter(|image| image.pdb_name.starts_with("nt")))
+    }
+
+    /// The address of an interrupt handler, or `None` if there is no mapped
+    /// table of them.
+    fn interrupt_handler(&self) -> Result<Option<u64>> {
+        /// Of `EFER`: the processor is in long mode, also while it runs 32-bit
+        /// code.
+        const LONG_MODE: u64 = 1 << 10;
+
+        if self.architecture()? == Architecture::Arm64 {
+            return Ok(Some(self.register(Arm64Register::VbarEl1)?.u64()));
+        }
+        let table = self.register(X64Register::Idtr)?.table().base;
+        let long_mode = self.register(X64Register::Efer)?.u64() & LONG_MODE != 0;
+        let mut entry = [0u8; 16];
+        let len = if long_mode { 16 } else { 8 };
+        match self.read_virtual(table, &mut entry[..len]) {
+            Ok(()) => {}
+            Err(error) if error.code() == codes::VM_SAVED_STATE_DUMP_E_VA_NOT_MAPPED => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        // The address is in three parts, around a selector and flags.
+        let [low, _, _, middle, high, higher, ..] = core::array::from_fn::<u64, 8, _>(|n| {
+            u16::from_le_bytes([entry[2 * n], entry[2 * n + 1]]).into()
+        });
+        Ok(Some(low | middle << 16 | high << 32 | higher << 48))
+    }
+
+    /// Every PE image that [`scan_for_dos_images`](Self::scan_for_dos_images)
+    /// finds in `range`, by address.
     pub fn dos_images(&self, range: Range<u64>) -> Result<Vec<DosImage>> {
         let mut images = Vec::new();
         self.scan_for_dos_images(range, &[], |image| {
             images.push(image.clone());
             ControlFlow::Continue(())
         })?;
+        images.sort_by_key(|image| image.base_address);
         Ok(images)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_go_on_until_a_part_is_short() {
+        let mut buffer = [0u8; 10];
+        let read = read_parts(5, &mut buffer, |start, part, len| {
+            assert_eq!((start, len), (5, 10));
+            part[..7].fill(1);
+            Ok(7)
+        });
+        assert_eq!(read.unwrap(), 7);
+        assert_eq!(buffer, [1, 1, 1, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(read_parts(0, &mut [], |_, _, _| unreachable!()).unwrap(), 0);
     }
 }

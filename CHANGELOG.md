@@ -7,12 +7,15 @@ All notable changes to this crate are documented here. The crate follows
 
 A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 that covers the whole saved state API. Breaking: see [Migrating from 0.2](README.md#migrating-from-02).
 
-- Fixed reading registers against current SDK versions of `vmsavedstatedumpprovider.dll`: the old bindings used the pre-2020 `GetRegisterValue` signature and crashed.
-- Removed `build.rs`. The crate no longer needs a specific SDK version to build; the DLL is found at run time.
+- Fixed reading registers with current SDK versions of `vmsavedstatedumpprovider.dll`: `GetRegisterValue` got other parameters in the SDK for Windows 11, and the old bindings crashed with it.
+- The DLL is loaded when it's first needed, from the program's folder, `PATH` or the newest Windows SDK, so that a program starts without it. DLLs of SDKs that are too old aren't used. `load_provider` picks one.
+- Removed `build.rs`. The crate no longer needs a specific SDK version, or any, to build.
 - Replaced `VmSavedStateDumpProvider` with `SavedState`, opened with `open_vmrs` or `open_bin_vsv` and released on drop, and its `Vp` values.
 - Registers are typed: `X64Register` (also for x86 guests) and `Arm64Register`, read as a `RegisterValue` with integer, segment, descriptor table and FPU/SSE control accessors.
-- Added Virtual Trust Levels (`guest_enabled_vtls`, `enabled_vtls`, `active_vtl`, `is_active_vtl_enabled`, `force_active_vtl`), `guest_os`, nested virtualization (`is_nested_virtualization_enabled`, `is_nested_host_mode`, `force_nested_host_mode`), `in_kernel_space`, `force_architecture`, `force_paging_mode`, `apply_memory_fix`, the memory block cache limit, and PE image scanning (`scan_for_dos_images`, `dos_images`).
-- Added the symbol provider: `SavedState::load_symbols` returns `Symbols`, with module symbol loading, type sizes, field offsets and layouts, global variables, call stack unwinding and a debug message callback.
+- Added reading of virtual memory (`read_virtual`), `translate`, which also tells how large an unmapped region is, and `windows_kernel`, which finds the kernel of a Windows guest.
+- A read of physical memory ends at a gap. The DLL goes on with the memory behind the gap, which has other addresses.
+- Added Virtual Trust Levels (`guest_enabled_vtls`, `enabled_vtls`, `active_vtl`, `is_active_vtl_enabled`, `force_active_vtl`), `guest_os`, nested virtualization (`is_nested_virtualization_enabled`, `is_nested_guest_mode`, `force_nested_host_mode`), `in_kernel_space`, `force_architecture`, `force_paging_mode`, `apply_memory_fix`, the memory block cache limit, and PE image scanning (`scan_for_dos_images`, `dos_images`).
+- Added guest symbols: `SavedState::load_symbols` returns `Symbols`, with type sizes, fields, global variables, call stacks and a callback for debug messages.
 - `locate_saved_state_files` returns `SavedStateFiles` with `PathBuf`s and takes an optional checkpoint name.
 - Every error is a `winerror_rs::Error`; `ResultCode` and `VmSavedStateDumpResult` are gone.
 - Edition 2024, MSRV 1.85. The crate builds on every target; the saved state API is Windows only. The test fixtures are no longer in the published package.

@@ -1,0 +1,21 @@
+# Saves the state of a Windows VM for the tests in ../guest.rs. It isn't part
+# of the crate: it needs hcs-rs, which is much larger.
+
+[package]
+name = "saved-windows-guest"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+hcs-rs = { version = "0.10", features = ["containers", "pull"] }
+
+# Until these versions are on crates.io.
+[patch.crates-io]
+dkreg = { git = "https://github.com/rafawo/dkreg", branch = "refresh" }
+hcs-rs = { git = "https://github.com/rafawo/hcs-rs", branch = "refresh" }
+virtdisk-rs = { git = "https://github.com/rafawo/virtdisk-rs", branch = "refresh" }
+winerror-rs = { git = "https://github.com/rafawo/winerror-rs", branch = "refresh" }
+winutils-rs = { git = "https://github.com/rafawo/winutils-rs", branch = "refresh" }

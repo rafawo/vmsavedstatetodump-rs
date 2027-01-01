@@ -9,18 +9,19 @@
 //! Reads the saved state fixtures in this folder. They come from a 4-VP x86
 //! virtual machine with 252 MiB of memory and no operating system installed.
 //!
-//! These tests need `vmsavedstatedumpprovider.dll` from the Windows SDK on
-//! `PATH`.
+//! These tests need the Windows SDK, for its `vmsavedstatedumpprovider.dll`.
 #![cfg(windows)]
 
-use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::slice;
 
 use vmsavedstatedump_rs::{
-    Architecture, MemoryChunk, PagingMode, SavedState, SavedStateFiles, X64Register,
-    apply_pending_replay_log,
+    Architecture, Arm64Register, GuestOs, PagingMode, SavedState, SavedStateFiles, Translation,
+    X64Register, apply_pending_replay_log, codes,
 };
-use winerror_rs::codes;
+
+/// The size of the guest's memory.
+const SIZE: u64 = 252 * 1024 * 1024;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -62,7 +63,8 @@ fn check_vps(state: &SavedState) {
     assert_eq!(vps.len(), 4);
     for vp in vps {
         assert_eq!(vp.architecture().unwrap(), Architecture::X86);
-        assert_eq!(vp.paging_mode().unwrap(), PagingMode::Bit32);
+        // The firmware runs without paging.
+        assert_eq!(vp.paging_mode().unwrap(), PagingMode::NonPaged);
         // The fixture's boot processor has ECX = 4; the others are zero.
         let ecx = vp.register(X64Register::Rcx).unwrap().u32();
         assert_eq!(ecx, if vp.id() == 0 { 4 } else { 0 }, "VP {}", vp.id());
@@ -80,41 +82,53 @@ fn bin_vsv_virtual_processors() {
 }
 
 #[test]
-fn every_register_can_be_read() {
+fn registers() {
     let state = vmrs();
     let vp = state.vp(0);
-    for register in X64Register::ALL {
-        let value = vp.register(register);
-        println!("{register:?} = {value:?}");
+    for &register in X64Register::ALL {
+        vp.register(register).unwrap();
     }
-    let cs = vp.register(X64Register::Cs).unwrap().segment();
-    println!("CS = {cs:?}");
-    let gdtr = vp.register(X64Register::Gdtr).unwrap().table();
-    println!("GDTR = {gdtr:?}");
+    let value = |register| vp.register(register).unwrap();
+    assert_eq!(value(X64Register::Rip).u64(), 0x5ba9);
+    assert_eq!(value(X64Register::Rflags).u32(), 0x1_0046);
+    assert_eq!(value(X64Register::Dr7).u32(), 0x400);
+    let cs = value(X64Register::Cs).segment();
+    assert_eq!((cs.base, cs.limit), (0xf_0000, 0xffff));
+    assert_eq!((cs.selector, cs.attributes), (0xf000, 0x9b));
+    let gdtr = value(X64Register::Gdtr).table();
+    assert_eq!((gdtr.base, gdtr.limit), (0xf_13f0, 0x20));
+    let x87 = value(X64Register::FpControlStatus).fp_control_status();
+    assert_eq!((x87.control, x87.status, x87.tag), (0x37f, 0, 0));
+    let sse = value(X64Register::XmmControlStatus).xmm_control_status();
+    assert_eq!(sse.status_control, 0x1f80);
+    assert_eq!(sse.status_control_mask, 0xffff);
+
+    let error = vp.register(Arm64Register::Pc).unwrap_err();
+    assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
+    let error = state.vp(4).register(X64Register::Rip).unwrap_err();
+    assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
 }
 
 #[test]
 fn memory_layout() {
     let state = vmrs();
-    let chunks = state.memory_chunks().unwrap();
-    assert_eq!(chunks.page_size(), 4096);
-    assert_eq!(
-        chunks.as_slice(),
-        [MemoryChunk {
-            start_page: 0,
-            page_count: 64512
-        }]
-    );
-    assert_eq!(chunks.total_size(), 264_241_152);
-    assert_eq!(state.raw_memory_size().unwrap(), 264_241_152);
-    // With a single chunk from address 0, physical addresses and raw offsets match.
-    assert_eq!(state.physical_to_raw_offset(0xC0FFE).unwrap(), 0xC0FFE);
+    let ranges = state.memory_ranges().unwrap();
+    assert_eq!(ranges, slice::from_ref(&(0..SIZE)));
+    assert_eq!(state.raw_memory_size().unwrap(), SIZE);
+    // With a single range from address 0, physical addresses and raw offsets match.
+    for (address, offset) in [
+        (0xC0FFE, Some(0xC0FFE)),
+        (SIZE - 1, Some(SIZE - 1)),
+        (SIZE, None),
+        (u64::MAX, None),
+    ] {
+        assert_eq!(state.physical_to_raw_offset(address).unwrap(), offset);
+    }
 }
 
 #[test]
 fn raw_memory_reads_to_the_end() {
     let state = vmrs();
-    let size = state.raw_memory_size().unwrap();
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut offset = 0u64;
     loop {
@@ -124,7 +138,7 @@ fn raw_memory_reads_to_the_end() {
             break;
         }
     }
-    assert_eq!(offset, size);
+    assert_eq!(offset, SIZE);
 }
 
 #[test]
@@ -137,72 +151,103 @@ fn physical_memory_reads() {
         .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
         .collect();
     assert_eq!(words, [75_826_887, 1_235_222_542, 3_439_375_364]);
+    let mut raw = [0u8; 12];
+    assert_eq!(state.read_raw(0xC0FFE, &mut raw).unwrap(), 12);
+    assert_eq!(raw, bytes);
+
+    // At the end of the memory, and past it.
+    assert_eq!(state.read_physical(SIZE - 5, &mut bytes).unwrap(), 5);
+    assert_eq!(state.read_physical(SIZE, &mut bytes).unwrap(), 0);
+    assert_eq!(state.read_physical(0, &mut []).unwrap(), 0);
 }
 
 #[test]
-fn address_translation_needs_page_tables() {
-    // No guest ever ran, so there are no page tables to translate through.
-    let error = vmrs().vp(0).virtual_to_physical(0xC0FFE).unwrap_err();
-    println!("{error}");
+fn without_paging_addresses_are_physical() {
+    let state = vmrs();
+    let vp = state.vp(0);
+    assert_eq!(vp.virtual_to_physical(0xC0FFE).unwrap(), 0xC0FFE);
+    assert_eq!(vp.translate(0).unwrap(), Translation::Mapped(0));
+    let (mut bytes, mut same) = ([0u8; 5000], [0u8; 5000]);
+    vp.read_virtual(0xC0FFE, &mut bytes).unwrap();
+    assert_eq!(state.read_physical(0xC0FFE, &mut same).unwrap(), 5000);
+    assert_eq!(bytes, same);
+    let error = vp.read_virtual(SIZE - 5, &mut bytes).unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_HANDLE_EOF);
+
+    // A mode that the caller picks counts for that processor only. There are no
+    // page tables, so most addresses aren't mapped with it.
+    vp.force_paging_mode(PagingMode::Long).unwrap();
+    assert_eq!(vp.paging_mode().unwrap(), PagingMode::Long);
+    assert_eq!(state.vp(1).paging_mode().unwrap(), PagingMode::NonPaged);
+    vp.force_paging_mode(PagingMode::Bit32).unwrap();
+    assert_eq!(vp.paging_mode().unwrap(), PagingMode::Bit32);
+    vp.force_paging_mode(PagingMode::NonPaged).unwrap();
+    assert_eq!(vp.virtual_to_physical(0xC0FFE).unwrap(), 0xC0FFE);
 }
 
 #[test]
 fn memory_block_cache_limit_round_trips() {
     let state = vmrs();
-    let limit = state.memory_block_cache_limit().unwrap();
-    println!("cache limit {limit}");
-    state
-        .set_memory_block_cache_limit(64 * 1024 * 1024)
-        .unwrap();
-    assert_eq!(state.memory_block_cache_limit().unwrap(), 64 * 1024 * 1024);
+    assert_eq!(state.memory_block_cache_limit().unwrap(), 0);
+    state.set_memory_block_cache_limit(64).unwrap();
+    assert_eq!(state.memory_block_cache_limit().unwrap(), 64);
 }
 
 #[test]
-fn guest_state_queries() {
-    // The fixture has no guest OS, so most of these report empty values or
-    // errors; the test shows that every call returns instead of crashing.
+fn a_guest_without_an_operating_system() {
     let state = vmrs();
-    println!("guest VTLs: {:?}", state.guest_enabled_vtls());
-    println!("guest OS: {:?}", state.guest_os(0));
-    println!(
-        "nested virtualization: {:?}",
-        state.is_nested_virtualization_enabled()
-    );
+    assert_eq!(state.guest_os(0).unwrap(), GuestOs::Unknown);
+    let error = state.guest_os(1).unwrap_err();
+    assert_eq!(error.code(), codes::E_INVALIDARG);
+    assert_eq!(state.guest_enabled_vtls().unwrap().bits(), 1);
+    assert!(!state.is_nested_virtualization_enabled().unwrap());
+
     let vp = state.vp(0);
-    println!("in kernel space: {:?}", vp.in_kernel_space());
-    println!("enabled VTLs: {:?}", vp.enabled_vtls());
-    println!("active VTL: {:?}", vp.active_vtl());
-    println!("active VTL enabled: {:?}", vp.is_active_vtl_enabled());
-    println!("nested host mode: {:?}", vp.is_nested_host_mode());
-    let mut found = 0;
-    let scan = vp.scan_for_dos_images(0..0x10_0000, &[], |image| {
-        println!("found {image:?}");
-        found += 1;
-        ControlFlow::Continue(())
-    });
-    println!("DOS image scan: {scan:?}, {found} found");
+    assert!(vp.in_kernel_space().unwrap());
+    assert!(!vp.is_nested_guest_mode().unwrap());
+    vp.force_nested_host_mode(true).unwrap_err();
+    assert_eq!(vp.windows_kernel().unwrap(), None);
+    assert_eq!(vp.dos_images(0..0x10_0000).unwrap(), []);
 }
 
 #[test]
-fn forcing_architecture_and_paging_mode() {
+fn virtual_trust_levels() {
+    let state = vmrs();
+    let vp = state.vp(0);
+    assert_eq!(vp.enabled_vtls().unwrap().bits(), 1);
+    assert_eq!(vp.active_vtl().unwrap(), 0);
+    assert!(vp.is_active_vtl_enabled().unwrap());
+
+    // It's the active one all the same.
+    let not_enabled = codes::VM_SAVED_STATE_DUMP_E_VP_VTL_NOT_ENABLED;
+    let error = vp.force_active_vtl(1).unwrap_err();
+    assert_eq!(error.code(), not_enabled, "{error:?}");
+    assert!(!vp.is_active_vtl_enabled().unwrap());
+    let error = vp.register(X64Register::Rip).unwrap_err();
+    assert_eq!(error.code(), not_enabled, "{error:?}");
+    vp.force_active_vtl(0).unwrap();
+    assert_eq!(vp.register(X64Register::Rip).unwrap().u64(), 0x5ba9);
+}
+
+#[test]
+fn forcing_an_architecture() {
     let state = vmrs();
     let vp = state.vp(1);
-    vp.force_paging_mode(PagingMode::NonPaged).unwrap();
-    // Without paging, a virtual address is its physical address.
-    println!("{:?}", vp.virtual_to_physical(0x1000));
-    vp.force_architecture(Architecture::X86).unwrap();
-    assert_eq!(vp.architecture().unwrap(), Architecture::X86);
+    vp.force_architecture(Architecture::Arm64).unwrap();
+    assert_eq!(vp.architecture().unwrap(), Architecture::Arm64);
+    assert_eq!(state.vp(0).architecture().unwrap(), Architecture::X86);
 }
 
 #[test]
 fn replay_log_applies_to_a_copy() {
-    // The API opens the file exclusively and rewrites it, so it gets a copy of
-    // its own fixture.
+    // The API opens the file exclusively and rewrites it, so it gets a copy.
+    // Nothing is pending in this file: how a pending log changes one isn't
+    // tested.
     let copy = std::env::temp_dir().join(format!(
         "vmsavedstatedump-replay-{}.vmrs",
         std::process::id()
     ));
-    std::fs::copy(fixture("test_file.apply_pending_replay_log.VMRS"), &copy).unwrap();
+    std::fs::copy(fixture("test_file.VMRS"), &copy).unwrap();
     apply_pending_replay_log(&copy).unwrap();
     assert_eq!(SavedState::open_vmrs(&copy).unwrap().vp_count().unwrap(), 4);
     std::fs::remove_file(&copy).unwrap();
