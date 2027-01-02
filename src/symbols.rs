@@ -14,11 +14,15 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SYMOPT_IGNORE_CVREC, SymGetOptions, SymSetOptions,
+};
 use windows_sys::Win32::System::Hypervisor as sys;
 use windows_sys::Win32::System::Threading::{
     CreateMutexA, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 use winerror_rs::{Error, Result, codes};
+use winutils_rs::library::Library;
 use winutils_rs::mem::LocalMem;
 use winutils_rs::wide;
 
@@ -44,6 +48,28 @@ pub(crate) fn dbghelp() -> DbgHelp {
 }
 
 impl DbgHelp {
+    /// Has DbgHelp never open the path that an image has for its symbol file.
+    /// The guest decides what's there.
+    ///
+    /// The provider must have loaded its symbol part already: that sets DbgHelp's
+    /// options too.
+    fn ignore_paths_of_images(&self) -> Result<()> {
+        type GetOptions = unsafe extern "system" fn() -> u32;
+        type SetOptions = unsafe extern "system" fn(u32) -> u32;
+        // This only checks the types. To call these would make the DLL an import
+        // of the program, which has to start without it.
+        const _: (GetOptions, SetOptions) = (SymGetOptions, SymSetOptions);
+        // SAFETY: the provider uses this DLL, so it's loaded already, and stays so.
+        let library = unsafe { Library::load("dbghelp.dll") }?;
+        // SAFETY: the types are those of the functions, and nobody else uses
+        // DbgHelp now.
+        unsafe {
+            let options = library.symbol::<GetOptions>("SymGetOptions")?();
+            library.symbol::<SetOptions>("SymSetOptions")?(options | SYMOPT_IGNORE_CVREC);
+        }
+        Ok(())
+    }
+
     /// Unloads the symbols of `state`.
     pub(crate) fn release(mut self, state: *mut c_void) {
         // SAFETY: the provider was loaded by `load_symbols` for this state,
@@ -142,6 +168,20 @@ impl SavedState {
     /// Servers need `symsrv.dll`. Windows Server 2025 has one. Otherwise put the
     /// one of the SDK's Debugging Tools next to the program, with the
     /// `dbghelp.dll` from there.
+    ///
+    /// # Guests that aren't trusted
+    ///
+    /// An image says where its symbol file was on the computer that built it, and
+    /// DbgHelp would look there last. In a guest that someone has taken over, that
+    /// can be any path, such as one on a server of theirs, which Windows would sign
+    /// in to. So this sets DbgHelp's option `SYMOPT_IGNORE_CVREC`, for the whole
+    /// program, and only the file's name counts. To find the symbols of images of
+    /// your own, add their folder to `search_path`, or clear the option in
+    /// [`with_dbghelp`](Symbols::with_dbghelp).
+    ///
+    /// DbgHelp isn't made for images that are there to do harm. For one, it reads
+    /// past the end of its memory if the name of the symbol file has no end. So
+    /// look at such a guest in a process that has nothing to lose.
     pub fn load_symbols(&self, search_path: Option<&str>) -> Result<Symbols<'_>> {
         let search_path = search_path.map(wide::argument).transpose()?;
         let mut dbghelp = dbghelp();
@@ -163,7 +203,11 @@ impl SavedState {
         }?;
         *dbghelp.owner = Some(self.raw() as usize);
         self.symbols.set(true);
-        Ok(Symbols { state: self })
+        let symbols = Symbols { state: self };
+        let result = dbghelp.ignore_paths_of_images();
+        // Dropping the symbols takes it again.
+        drop(dbghelp);
+        result.map(|()| symbols)
     }
 }
 
@@ -241,6 +285,10 @@ impl<'a> Symbols<'a> {
     /// `ntkrnlmp.exe`, and `module_name` the one that lookups have for it, such
     /// as `nt`. The image in the guest's memory tells which symbols belong to
     /// it. They can take a while to download the first time.
+    ///
+    /// This succeeds without symbols too, and then lookups only find what the
+    /// image exports. [`set_debug_callback`](Self::set_debug_callback) tells where
+    /// they were looked for.
     ///
     /// An image that's loaded already keeps its module name, and this does
     /// nothing. To start over, drop the `Symbols` and load them again.
@@ -395,6 +443,10 @@ impl<'a> Symbols<'a> {
     /// This needs the symbols of the images that the calls go through. It loads
     /// those in `modules`, which stay loaded, besides the ones that
     /// [`load_module`](Self::load_module) did. Without any it fails.
+    ///
+    /// Behind a call from an image that isn't among them, such as a driver, the
+    /// rest of the stack can be wrong or missing, and this can fail with
+    /// `ERROR_INVALID_ADDRESS`.
     pub fn unwind_call_stack(
         &self,
         vp: u32,
