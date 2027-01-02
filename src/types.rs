@@ -144,7 +144,8 @@ pub enum Translation {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DosImage {
     /// The name of the image's PDB without its extension, such as `ntkrnlmp`
-    /// for the Windows kernel.
+    /// for the Windows kernel. It comes from the guest's memory, where it can be
+    /// anything: don't use it as the name of a file if the guest isn't trusted.
     pub pdb_name: String,
     /// The guest virtual address the image is loaded at.
     pub base_address: u64,

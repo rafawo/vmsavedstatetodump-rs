@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vmsavedstatedump_rs::{
-    Architecture, DosImage, GuestOs, MicrosoftOs, Module, PagingMode, SavedState, Symbols,
+    Architecture, DosImage, GuestOs, MicrosoftOs, Module, PagingMode, Result, SavedState, Symbols,
     Translation, Vp, X64Register, codes,
 };
 
@@ -47,6 +47,15 @@ fn kernel(state: &SavedState) -> DosImage {
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// DbgHelp's option `SYMOPT_IGNORE_CVREC`.
+const IGNORE_CVREC: u32 = 0x80;
+
+#[link(name = "dbghelp", kind = "raw-dylib")]
+unsafe extern "system" {
+    safe fn SymGetOptions() -> u32;
+    safe fn SymSetOptions(options: u32) -> u32;
 }
 
 /// Symbols with the kernel's as `nt`.
@@ -292,28 +301,125 @@ fn call_stacks() {
     let _one = one_at_a_time();
     let state = guest();
     let kernel = kernel(&state);
-    {
+    let vp = {
         let symbols = symbols(&state, &kernel);
-        for vp in state.vps().unwrap() {
-            let stack = symbols.unwind_call_stack(vp.id(), &[], 32).unwrap();
-            assert!(stack.contains("ntkrnlmp!Ki"), "{stack}");
-            let first = symbols.unwind_call_stack(vp.id(), &[], 1).unwrap();
-            assert_eq!(first.lines().count(), 2, "{first}");
-            assert!(stack.starts_with(first.trim_end()), "{first} {stack}");
-        }
-    }
+        let stacks: Vec<_> = state
+            .vps()
+            .unwrap()
+            .map(|vp| (vp.id(), symbols.unwind_call_stack(vp.id(), &[], 32)))
+            .collect();
+        // An idle processor, for one. Another can have been in a driver or a
+        // program, whose symbols aren't here.
+        let idle = |(vp, stack): &(u32, Result<String>)| {
+            let stack = stack.as_ref().ok()?;
+            stack.contains("ntkrnlmp!Ki").then(|| (*vp, stack.clone()))
+        };
+        let (vp, stack) = stacks
+            .iter()
+            .find_map(idle)
+            .unwrap_or_else(|| panic!("{stacks:#?}"));
+        let first = symbols.unwind_call_stack(vp, &[], 1).unwrap();
+        assert_eq!(first.lines().count(), 2, "{first}");
+        assert!(stack.starts_with(first.trim_end()), "{first} {stack}");
+        vp
+    };
 
     // With the modules given for the call, under a name of the caller's.
     let symbols = state.load_symbols(None).unwrap();
-    symbols.unwind_call_stack(0, &[], 32).unwrap_err();
+    symbols.unwind_call_stack(vp, &[], 32).unwrap_err();
     let modules = [Module {
         name: "windows.exe".to_owned(),
         image: kernel,
     }];
-    let stack = symbols.unwind_call_stack(0, &modules, 32).unwrap();
+    let stack = symbols.unwind_call_stack(vp, &modules, 32).unwrap();
     assert!(stack.contains("windows!Ki"), "{stack}");
-    let size = symbols.type_size(0, "windows!_LIST_ENTRY").unwrap();
+    let size = symbols.type_size(vp, "windows!_LIST_ENTRY").unwrap();
     assert_eq!(size, Some(16));
+}
+
+/// What an image's header says about its symbol file.
+struct CodeView {
+    /// The folder that symbol servers have the file in.
+    id: String,
+    /// Where the file's name is, which is the end of the record.
+    name: u64,
+    /// Where the record's size is.
+    size: u64,
+}
+
+impl CodeView {
+    /// The bytes of the record before the file's name.
+    const HEADER: u32 = 24;
+
+    fn of(vp: &Vp, image: &DosImage) -> Self {
+        fn read<const N: usize>(vp: &Vp, address: u64) -> [u8; N] {
+            let mut bytes = [0; N];
+            vp.read_virtual(address, &mut bytes).unwrap();
+            bytes
+        }
+        let number = |address| u64::from(u32::from_le_bytes(read(vp, address)));
+        let base = image.base_address;
+        // The seventh directory of a 64-bit image is the one for debuggers.
+        let directory = base + number(base + 0x3c) + 24 + 112 + 6 * 8;
+        let (entries, size) = (base + number(directory), number(directory + 4));
+        let entry = (entries..entries + size)
+            .step_by(28)
+            .find(|entry| number(entry + 12) == 2)
+            .expect("a CodeView record");
+        let record = base + number(entry + 20);
+        assert_eq!(&read::<4>(vp, record), b"RSDS");
+        let [a, b, c, d, e, f, g, h, rest @ ..] = read::<16>(vp, record + 4);
+        let mut id: String = [d, c, b, a, f, e, h, g]
+            .iter()
+            .chain(&rest)
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        id += &format!("{:X}", number(record + 20));
+        Self {
+            id,
+            name: record + u64::from(Self::HEADER),
+            size: entry + 16,
+        }
+    }
+}
+
+/// An image names its symbol file by a path, and the guest can put any there.
+#[test]
+#[ignore = "needs the saved state of a Windows guest"]
+fn a_guest_does_not_choose_files_of_the_host() {
+    let _one = one_at_a_time();
+    let state = guest();
+    let vp = state.vp(0);
+    let kernel = kernel(&state);
+    drop(symbols(&state, &kernel));
+
+    // The kernel's symbols in another place, and under another name.
+    let record = CodeView::of(&vp, &kernel);
+    let program = std::env::current_exe().unwrap();
+    let folder = program.with_file_name("sym").join("ntkrnlmp.pdb");
+    let file = program.with_file_name("chosen-by-the-guest.pdb");
+    std::fs::copy(folder.join(&record.id).join("ntkrnlmp.pdb"), &file).unwrap();
+    let name = format!("{}\0", file.to_str().unwrap());
+    let size = CodeView::HEADER + name.len() as u32;
+    vp.apply_memory_fix(record.name, name.as_bytes()).unwrap();
+    vp.apply_memory_fix(record.size, &size.to_le_bytes())
+        .unwrap();
+
+    // DbgHelp would take them.
+    for (ignored, size) in [(true, None), (false, Some(16))] {
+        let symbols = state.load_symbols(None).unwrap();
+        if !ignored {
+            symbols
+                .with_dbghelp(|_| SymSetOptions(SymGetOptions() & !IGNORE_CVREC))
+                .unwrap();
+        }
+        symbols.load_module("ntkrnlmp.exe", "nt", &kernel).unwrap();
+        assert_eq!(symbols.type_size(0, "nt!_LIST_ENTRY").unwrap(), size);
+        // What the image exports is there without symbols.
+        let export = symbols.global_variable(0, "nt!NtBuildNumber").unwrap();
+        assert!(export.is_some());
+    }
+    std::fs::remove_file(file).unwrap();
 }
 
 #[test]

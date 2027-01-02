@@ -18,6 +18,8 @@
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+
     use hcs_rs::layers::LayerStore;
     use hcs_rs::storage::create_utility_vm_scratch;
     use hcs_rs::utility_vm::UtilityVm;
@@ -37,6 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .savable()
         .create()?;
     vm.start()?;
+    // A new guest is busy for a moment, and the call stacks of an idle one are
+    // simpler.
+    std::thread::sleep(Duration::from_secs(10));
     vm.save(&state)?;
     vm.close()?;
     let size = std::fs::metadata(&state)?.len();
